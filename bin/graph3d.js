@@ -15,8 +15,21 @@ function pythonCandidates() {
     return [{ command: process.env.GRAPH3D_PYTHON, args: [] }];
   }
 
+  const candidates = [];
+  for (const version of ["3.15", "3.14"]) {
+    const uvPython = childProcess.spawnSync("uv", ["python", "find", version], {
+      stdio: ["ignore", "pipe", "ignore"],
+      encoding: "utf8",
+      windowsHide: true
+    });
+    if (uvPython.status === 0 && uvPython.stdout.trim()) {
+      candidates.push({ command: uvPython.stdout.trim(), args: [] });
+    }
+  }
+
   if (process.platform === "win32") {
     return [
+      ...candidates,
       { command: "py", args: ["-3"] },
       { command: "python", args: [] },
       { command: "python3", args: [] }
@@ -24,6 +37,9 @@ function pythonCandidates() {
   }
 
   return [
+    ...candidates,
+    { command: "python3.15", args: [] },
+    { command: "python3.14", args: [] },
     { command: "python3", args: [] },
     { command: "python", args: [] }
   ];

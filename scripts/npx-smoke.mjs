@@ -31,25 +31,17 @@ function run(command, args, options = {}) {
   return result;
 }
 
-function quoteForCmd(value) {
-  const text = String(value);
-  if (/^[A-Za-z0-9_./:=@-]+$/.test(text)) {
-    return text;
-  }
-  return `"${text.replace(/"/g, '\\"')}"`;
-}
-
 function runNpm(args, options = {}) {
-  if (process.platform !== "win32") {
-    return run("npm", args, options);
+  if (process.platform === "win32" && process.env.npm_execpath) {
+    return run(process.execPath, [process.env.npm_execpath, ...args], options);
   }
-  const commandLine = ["npm", ...args.map(quoteForCmd)].join(" ");
-  return run(process.env.ComSpec || "cmd.exe", ["/d", "/s", "/c", commandLine], options);
+  return run(process.platform === "win32" ? "npm.cmd" : "npm", args, options);
 }
 
 const pack = runNpm(["pack", "--json"]);
 const packed = JSON.parse(pack.stdout);
-const tarball = packed[0]?.filename;
+const packedEntries = Array.isArray(packed) ? packed : Object.values(packed ?? {});
+const tarball = packedEntries[0]?.filename;
 
 if (!tarball) {
   console.error("ERROR: npm pack did not produce a tarball.");

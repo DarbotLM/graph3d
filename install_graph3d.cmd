@@ -11,12 +11,18 @@ if exist "%ROOT%.venv\Scripts\python.exe" (
     set "PYTHON_EXE=%ROOT%.venv\Scripts\python.exe"
     set "PYTHON_SCRIPTS=%ROOT%.venv\Scripts"
 ) else (
-    where python >nul 2>nul
-    if errorlevel 1 (
-        echo ERROR: python was not found on PATH and .venv\Scripts\python.exe does not exist.
-        exit /b 1
+    where uv >nul 2>nul
+    if not errorlevel 1 (
+        for /f "delims=" %%P in ('uv python find 3.15 2^>nul') do set "PYTHON_EXE=%%P"
     )
-    set "PYTHON_EXE=python"
+    if not defined PYTHON_EXE (
+        where python >nul 2>nul
+        if errorlevel 1 (
+            echo ERROR: Python 3.15/3.14 was not found and uv is unavailable.
+            exit /b 1
+        )
+        set "PYTHON_EXE=python"
+    )
 )
 
 echo Python: %PYTHON_EXE%
@@ -28,7 +34,7 @@ if errorlevel 1 (
     exit /b 1
 )
 
-"%PYTHON_EXE%" -c "import build" >nul 2>nul
+"%PYTHON_EXE%" -c "import build.__main__" >nul 2>nul
 if errorlevel 1 (
     echo Installing Python build backend helper...
     "%PYTHON_EXE%" -m pip install --upgrade build
@@ -54,11 +60,11 @@ if not defined WHEEL (
 )
 
 echo Installing local wheel: %WHEEL%
-"%PYTHON_EXE%" -m pip install --force-reinstall --no-deps "%WHEEL%"
+"%PYTHON_EXE%" -m pip install --force-reinstall "%WHEEL%"
 if errorlevel 1 exit /b 1
 
 if not defined PYTHON_SCRIPTS (
-    for /f "delims=" %%P in ('python -c "import sysconfig; print(sysconfig.get_path(chr(115)+chr(99)+chr(114)+chr(105)+chr(112)+chr(116)+chr(115)))"') do set "PYTHON_SCRIPTS=%%P"
+    for /f "delims=" %%P in ('"%PYTHON_EXE%" -c "import sysconfig; print(sysconfig.get_path(chr(115)+chr(99)+chr(114)+chr(105)+chr(112)+chr(116)+chr(115)))"') do set "PYTHON_SCRIPTS=%%P"
 )
 if defined PYTHON_SCRIPTS set "PATH=%PYTHON_SCRIPTS%;%PATH%"
 
