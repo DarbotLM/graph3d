@@ -72,9 +72,23 @@ function hasSupportedPython(candidate) {
 }
 
 function hasMatchingGraph3d(candidate) {
+  // Accept either an exact metadata version match, or an editable/dev install
+  // whose resolved module origin lives inside this very package root. The
+  // second branch matters because an editable install's dist-info/METADATA
+  // version string is a point-in-time snapshot written at install time: it
+  // does not refresh itself just because package.json/pyproject.toml bumped
+  // the version on disk later. Without this fallback, any such drift (e.g. a
+  // globally-registered editable graph3d left at an older metadata version
+  // than the current source) makes every candidate interpreter look
+  // "unmatched" even though it imports the exact code we are about to run,
+  // so the launcher would uselessly provision a brand-new managed venv and
+  // reinstall instead of reusing a perfectly current editable install. This
+  // never widens matching to a different checkout: the path check requires
+  // the resolved module origin to be inside packageRoot.
+  const pythonRoot = JSON.stringify(packageRoot);
   const probe = run(candidate, [
     "-c",
-    `import importlib.metadata as md; raise SystemExit(0 if md.version("graph3d") == "${packageVersion}" else 1)`
+    `import importlib.metadata as md, importlib.util, os; ver_ok = md.version("graph3d") == "${packageVersion}"; spec = None if ver_ok else importlib.util.find_spec("graph3d"); origin = os.path.normcase(os.path.realpath(spec.origin)) if (spec and spec.origin) else ""; root = os.path.normcase(os.path.realpath(${pythonRoot})); path_ok = bool(origin) and (origin == root or origin.startswith(root + os.sep)); raise SystemExit(0 if (ver_ok or path_ok) else 1)`
   ], { stdio: "ignore" });
   return probe.status === 0;
 }

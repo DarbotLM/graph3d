@@ -227,15 +227,6 @@ def to_wiki(
             "Re-run `graph3d extract .` to regenerate .graph3d_analysis.json."
         )
 
-    # Clear stale .md files from previous runs to prevent orphan accumulation.
-    # Community labels are LLM-generated (per skill.md Step 5) and non-deterministic
-    # across runs — the same conceptual community may be named differently each time
-    # (e.g. "AutoAgent Skills" → "AutoAgent Methodology"), leaving the previous file
-    # as an orphan. Since to_wiki() owns wiki/ entirely (always writes the full set),
-    # it can safely clear .md files at the start of each call.
-    for old_article in out.glob("*.md"):
-        old_article.unlink()
-
     labels = community_labels or {cid: f"Community {cid}" for cid in communities}
     cohesion = cohesion or {}
     god_nodes_data = god_nodes_data or []
@@ -246,6 +237,19 @@ def to_wiki(
 
     count = 0
     used_slugs: set[str] = set()
+    # Every article is staged into `files` (filename -> text) and committed in one
+    # publish_bundle() call at the end, instead of writing directly and separately
+    # globbing+unlinking old *.md files first. publish_bundle() owns stale-file
+    # cleanup itself: it only ever removes a flat file that (a) was part of THIS
+    # output_dir's own previously-published generation's file set and (b) is absent
+    # from this call's `files`. A user-authored .md file dropped into wiki/ was
+    # never part of any graph3d-published generation, so it is never a candidate
+    # for removal — see graph3d/snapshot.py. This also still correctly retires a
+    # community article whose label changed between runs (e.g. "AutoAgent Skills"
+    # -> "AutoAgent Methodology"): the old slug is in the previous generation's
+    # manifest and absent from the new `files`, so it is cleaned up same as before,
+    # just scoped to graph3d's own prior output instead of every *.md in the dir.
+    files: dict[str, str] = {}
 
     def _unique_slug(base: str) -> str:
         slug = base
@@ -261,7 +265,7 @@ def to_wiki(
         label = labels.get(cid, f"Community {cid}")
         article = _community_article(G, cid, nodes, label, labels, cohesion.get(cid), node_community)
         slug = _unique_slug(_safe_filename(label))
-        (out / f"{slug}.md").write_text(article, encoding="utf-8")
+        files[f"{slug}.md"] = article
         count += 1
 
     # God node articles
@@ -270,13 +274,39 @@ def to_wiki(
         if nid and nid in G:
             article = _god_node_article(G, nid, labels, node_community)
             slug = _unique_slug(_safe_filename(node_data['label']))
-            (out / f"{slug}.md").write_text(article, encoding="utf-8")
+            files[f"{slug}.md"] = article
             count += 1
 
-    # Index
-    (out / "index.md").write_text(
-        _index_md(communities, labels, god_nodes_data, G.number_of_nodes(), G.number_of_edges()),
-        encoding="utf-8",
+    # Index (Karpathy content catalog)
+    files["index.md"] = _index_md(communities, labels, god_nodes_data, G.number_of_nodes(), G.number_of_edges())
+
+    # log.md — append-only chronology (Karpathy LLM Wiki pattern). Content is
+    # computed upfront (reading whatever is physically on disk right now, same
+    # source of truth the old code used) so it can ride through the same
+    # publish_bundle() call as every other article instead of a separate late write.
+    from datetime import date
+
+    log_path = out / "log.md"
+    day = date.today().isoformat()
+    entry = (
+        f"## [{day}] export | wiki regenerate\n"
+        f"{count} articles + index ({G.number_of_nodes()} nodes, "
+        f"{G.number_of_edges()} edges, {len(communities)} communities).\n\n"
     )
+    if log_path.exists():
+        existing = log_path.read_text(encoding="utf-8")
+        if not existing.endswith("\n"):
+            existing += "\n"
+        files["log.md"] = existing + entry
+    else:
+        files["log.md"] = (
+            "# Wiki Log\n\n"
+            "> Append-only chronology. Entries: `## [YYYY-MM-DD] kind | Title`\n\n"
+            + entry
+        )
+
+    from graph3d.snapshot import publish_bundle
+
+    publish_bundle(out, files)
 
     return count

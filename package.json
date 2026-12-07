@@ -24,6 +24,7 @@
     "graph3d/*.py",
     "graph3d/schemas/*.json",
     "graph3d/skill*.md",
+    "graph3d/schemas/*.json",
     "docs/*.md",
     "docs/apim/*",
     "docs/specs/*.md",

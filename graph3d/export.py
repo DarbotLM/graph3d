@@ -944,6 +944,360 @@ def _cap_filename(s: str, limit: int = 200) -> str:
     return f"{truncated}_{digest}"
 
 
+def _obsidian_app_config() -> dict:
+    """Obsidian app settings aligned with the Karpathy LLM Wiki tips.
+
+    - attachmentFolderPath: local assets for clipped images (Web Clipper flow)
+    - newLinkFormat / useMarkdownLinks: keep [[wikilinks]] as the native graph edges
+    - showUnsupportedFiles: allow raw/ binary sources to sit beside the wiki
+    """
+    return {
+        "attachmentFolderPath": "assets",
+        "newLinkFormat": "shortest",
+        "useMarkdownLinks": False,
+        "alwaysUpdateLinks": True,
+        "newFileLocation": "root",
+        "showUnsupportedFiles": True,
+        "showLineNumber": False,
+        "strictLineBreaks": False,
+        "readableLineLength": True,
+        "promptDelete": True,
+        "trashOption": "local",
+    }
+
+
+def _obsidian_core_plugins() -> dict:
+    """Core plugins that map to LLM Wiki navigation and maintenance."""
+    return {
+        "file-explorer": True,
+        "global-search": True,
+        "switcher": True,
+        "graph": True,
+        "backlink": True,
+        "outgoing-link": True,
+        "tag-pane": True,
+        "page-preview": True,
+        "note-composer": True,
+        "command-palette": True,
+        "editor-status": True,
+        "outline": True,
+        "word-count": True,
+        "file-recovery": True,
+        "canvas": True,
+        "bookmarks": True,
+        "properties": True,
+        # Off by default — optional for personal journals, not required by the pattern
+        "daily-notes": False,
+        "templates": True,
+        "sync": False,
+        "publish": False,
+    }
+
+
+def _obsidian_community_plugins() -> list[str]:
+    """Recommended community plugins from the LLM Wiki pattern (install in Obsidian)."""
+    return [
+        "dataview",  # frontmatter queries on community hub notes
+        "marp",  # markdown slide decks from wiki content
+    ]
+
+
+def _obsidian_hotkeys() -> dict:
+    """Hotkeys that support the Web Clipper → local assets ingest tip."""
+    return {
+        "editor:download-attachments": [
+            {
+                "modifiers": ["Mod", "Shift"],
+                "key": "D",
+            }
+        ]
+    }
+
+
+def _obsidian_graph_config(community_labels: dict[int, str] | None) -> dict:
+    """Graph view: community color groups + settings useful for hub/orphan discovery."""
+    color_groups = [
+        {
+            "query": f"tag:#community/{_obsidian_tag(label)}",
+            "color": {
+                "a": 1,
+                "rgb": int(COMMUNITY_COLORS[cid % len(COMMUNITY_COLORS)].lstrip("#"), 16),
+            },
+        }
+        for cid, label in sorted((community_labels or {}).items())
+    ]
+    return {
+        "collapse-filter": False,
+        "search": "",
+        "showTags": True,
+        "showAttachments": False,
+        "hideUnresolved": False,
+        "showOrphans": True,
+        "collapse-color-groups": False,
+        "colorGroups": color_groups,
+        "collapse-display": False,
+        "showArrow": True,
+        "textFadeMultiplier": 0,
+        "nodeSizeMultiplier": 1,
+        "lineSizeMultiplier": 1,
+        "collapse-forces": False,
+        "centerStrength": 0.5,
+        "repelStrength": 10,
+        "linkStrength": 1,
+        "linkDistance": 250,
+        "scale": 1,
+        "close": False,
+    }
+
+
+def _obsidian_schema_md() -> str:
+    """Schema document (Karpathy LLM Wiki 'schema' layer) for agents maintaining the vault."""
+    return """# LLM Wiki Schema (graph3d Obsidian vault)
+
+This vault is the **wiki layer** of a Karpathy-style LLM Wiki. You (the LLM agent) own
+these notes; the human owns sourcing and questions. Do not modify raw sources.
+
+## Three layers
+
+| Layer | Location | Who writes | Rules |
+|-------|----------|------------|-------|
+| **Raw sources** | project `raw/` (or corpus root) | Human / `graph3d add` | **Immutable** — read only, never edit |
+| **Wiki (this vault)** | this directory | LLM / `graph3d export obsidian` | Create, update, cross-link, file answers |
+| **Schema (this file)** | `AGENTS.md` | Human + LLM co-evolve | Conventions + workflows below |
+
+Also see project-level `AGENTS.md` / `CLAUDE.md` for graph3d query rules.
+
+## Page types
+
+- **Entity / concept notes** — one `.md` per graph node; YAML frontmatter + `[[wikilinks]]`
+- **Community hubs** — `_COMMUNITY_*.md` topic overviews with Dataview live queries
+- **index.md** — content catalog (read this first when answering questions)
+- **log.md** — append-only chronology of ingest / query / lint / export events
+- **graph.canvas** — spatial community layout (open in Obsidian Canvas)
+- **assets/** — local attachment folder for clipped images
+
+## Frontmatter conventions
+
+Node notes use:
+
+```yaml
+---
+source_file: "path/to/source"
+type: "code|document|paper|image|..."
+community: "Community Name"
+tags:
+  - graph3d/code
+  - graph3d/EXTRACTED
+  - community/Community_Name
+---
+```
+
+Dataview (community plugin) can query these fields. Install **Dataview** and **Marp**
+from Community plugins if missing — `community-plugins.json` lists them as enabled.
+
+## Operations
+
+### Ingest
+
+1. Drop a source into `raw/` or run `graph3d add <url>` (optional `--author` / `--contributor`).
+2. Rebuild graph: `graph3d update .` (code-only is free; docs/papers need LLM extraction).
+3. Refresh vault: `graph3d export obsidian` (or `/graph3d --obsidian`).
+4. Discuss key takeaways with the human; strengthen entity/community notes if needed.
+5. Append to `log.md`:
+   `## [YYYY-MM-DD] ingest | Source Title`
+
+A single source may touch many notes (entities + communities + index + log).
+
+### Query
+
+1. Read [[index]] first to find relevant pages; drill into notes; cite `source_file`.
+2. Or run `graph3d query "..."`, `graph3d path "A" "B"`, `graph3d explain "X"`.
+3. **File good answers back** into this vault (new analysis/comparison page) and/or:
+   `graph3d save-result --question "..." --answer "..." --type query --nodes ...`
+4. Append to `log.md`:
+   `## [YYYY-MM-DD] query | short question summary`
+
+Answers may be markdown, comparison tables, Marp slide decks, charts, or canvas layouts.
+
+### Lint (health check)
+
+Periodically audit the vault / graph:
+
+- Contradictions between notes or vs newer sources
+- Stale claims superseded by recent ingests
+- Orphan notes (no inbound links) — Graph view → show orphans
+- Important concepts mentioned but lacking a page
+- Missing cross-references / weak community cohesion
+- Data gaps worth a web search or new source
+
+Append: `## [YYYY-MM-DD] lint | summary of findings`
+
+Suggested questions from `GRAPH_REPORT.md` are a good lint seed list.
+
+## Indexing and logging
+
+- **index.md** — content-oriented catalog; regenerate on every export; use as the entry point
+- **log.md** — chronological; each entry starts with `## [YYYY-MM-DD] kind | Title` so
+  `Select-String -Pattern '^## \\[' log.md` (or `grep '^## \\[' log.md | tail`) works
+
+## Obsidian settings (shipped under `.obsidian/`)
+
+| File | Purpose |
+|------|---------|
+| `app.json` | Attachment folder `assets/`, wikilinks, always-update-links |
+| `graph.json` | Community color groups, show orphans/tags/arrows |
+| `core-plugins.json` | Graph, backlinks, tags, canvas, outline, search, … |
+| `community-plugins.json` | Dataview + Marp (install via Community plugins UI) |
+| `hotkeys.json` | `Mod+Shift+D` → Download attachments for current file |
+
+**Web Clipper tip:** clip articles into `raw/`, open the note, hit download-attachments
+so images land under `assets/` for local LLM vision.
+
+## CLI helpers
+
+```
+graph3d add <url>                 # raw ingest
+graph3d update .                  # incremental graph rebuild
+graph3d export obsidian           # regenerate this vault
+graph3d export wiki               # agent-crawlable wiki/ (index + communities)
+graph3d query / path / explain    # structured graph Q&A
+graph3d save-result ...           # file answer back into the corpus
+```
+
+Optional: [qmd](https://github.com/tobi/qmd) for hybrid BM25/vector search over large vaults.
+
+---
+*Generated by [graph3d](https://github.com/DarbotLM/graph3d) for the LLM Wiki pattern.*
+"""
+
+
+def _obsidian_note_basename(label: str) -> str:
+    """Filename stem for an Obsidian note (mirrors to_obsidian safe_name, without dedup)."""
+    cleaned = re.sub(
+        r'[\\/*?:"<>|#^[\]]',
+        "",
+        label.replace("\r\n", " ").replace("\r", " ").replace("\n", " "),
+    ).strip()
+    cleaned = re.sub(r"\.(md|mdx|qmd|markdown)$", "", cleaned, flags=re.IGNORECASE)
+    return _cap_filename(cleaned) if cleaned else "unnamed"
+
+
+def _obsidian_index_md(
+    G: nx.Graph,
+    communities: dict[int, list[str]],
+    community_labels: dict[int, str] | None,
+    node_filename: dict[str, str],
+    _node_community: dict[str, int] | None = None,
+) -> str:
+    """Content catalog (Karpathy index.md) for agent + human navigation."""
+    labels = community_labels or {}
+    lines: list[str] = [
+        "# Wiki Index",
+        "",
+        "> Content catalog for this vault. **Read this first** when answering questions, "
+        "then drill into linked notes. Regenerated on every `graph3d export obsidian`.",
+        "",
+        f"**{G.number_of_nodes()} entities · {G.number_of_edges()} links · "
+        f"{len(communities)} communities**",
+        "",
+        "---",
+        "",
+        "## Schema & ops",
+        "",
+        "- [[AGENTS]] — vault schema (ingest / query / lint)",
+        "- [[log]] — chronological event log",
+        "- [[graph]] — Obsidian Canvas overview",
+        "",
+        "---",
+        "",
+        "## Communities",
+        "(topic hubs — largest first)",
+        "",
+    ]
+    for cid, members in sorted(communities.items(), key=lambda x: -len(x[1])):
+        name = labels.get(cid, f"Community {cid}")
+        community_file = f"_COMMUNITY_{_obsidian_note_basename(name)}"
+        lines.append(f"- [[{community_file}|{name}]] — {len(members)} nodes")
+    lines.append("")
+
+    # Group entities by file_type
+    by_type: dict[str, list[tuple[str, str, int]]] = {}
+    for nid, data in G.nodes(data=True):
+        ftype = data.get("file_type") or "concept"
+        label = data.get("label", nid)
+        fname = node_filename[nid]
+        by_type.setdefault(ftype, []).append((fname, label, G.degree(nid)))
+
+    lines += ["---", "", "## Entities by type", ""]
+    for ftype in sorted(by_type.keys()):
+        items = sorted(by_type[ftype], key=lambda x: (-x[2], x[1].lower()))
+        lines.append(f"### {ftype} ({len(items)})")
+        # Cap long lists so index stays scannable
+        for fname, label, deg in items[:40]:
+            lines.append(f"- [[{fname}|{label}]] — {deg} connections")
+        if len(items) > 40:
+            lines.append(f"- *… and {len(items) - 40} more*")
+        lines.append("")
+
+    # Sources
+    sources = sorted({
+        (G.nodes[n].get("source_file") or "")
+        for n in G.nodes
+    } - {""})
+    if sources:
+        lines += ["---", "", "## Sources", "(immutable raw files referenced by notes)", ""]
+        for src in sources[:80]:
+            lines.append(f"- `{src}`")
+        if len(sources) > 80:
+            lines.append(f"- *… and {len(sources) - 80} more*")
+        lines.append("")
+
+    # Hubs (god-node-ish by degree)
+    hubs = sorted(G.nodes, key=lambda n: G.degree(n), reverse=True)[:15]
+    if hubs:
+        lines += ["---", "", "## Hubs", "(highest degree — load-bearing concepts)", ""]
+        for nid in hubs:
+            data = G.nodes[nid]
+            lines.append(
+                f"- [[{node_filename[nid]}|{data.get('label', nid)}]] — {G.degree(nid)} connections"
+            )
+        lines.append("")
+
+    lines += [
+        "---",
+        "",
+        "*Generated by [graph3d](https://github.com/DarbotLM/graph3d)*",
+    ]
+    return "\n".join(lines)
+
+
+def _append_obsidian_log(log_path: Path, kind: str, title: str, detail: str = "") -> None:
+    """Append a parseable log entry: ## [YYYY-MM-DD] kind | Title"""
+    from datetime import date
+
+    day = date.today().isoformat()
+    header = f"## [{day}] {kind} | {title}"
+    block = header + "\n"
+    if detail:
+        block += f"{detail.rstrip()}\n"
+    block += "\n"
+
+    if not log_path.exists():
+        preamble = (
+            "# Wiki Log\n\n"
+            "> Append-only chronology of vault evolution (ingest, query, lint, export).\n"
+            "> Each entry starts with `## [YYYY-MM-DD] kind | Title` for easy grepping.\n\n"
+        )
+        log_path.write_text(preamble + block, encoding="utf-8")
+    else:
+        existing = log_path.read_text(encoding="utf-8")
+        # Avoid duplicate export entry for the same day+title on re-runs in one day:
+        # still append — re-exports are real events. Keep append-only pure.
+        if not existing.endswith("\n"):
+            existing += "\n"
+        log_path.write_text(existing + block, encoding="utf-8")
+
+
 def to_obsidian(
     G: nx.Graph,
     communities: dict[int, list[str]],
@@ -951,33 +1305,46 @@ def to_obsidian(
     community_labels: dict[int, str] | None = None,
     cohesion: dict[int, float] | None = None,
 ) -> int:
-    """Export graph as an Obsidian vault - one .md file per node with [[wikilinks]],
-    plus one _COMMUNITY_name.md overview note per community (sorted to top by underscore prefix).
+    """Export graph as an Obsidian vault implementing the Karpathy LLM Wiki pattern.
 
-    Open the output directory as a vault in Obsidian to get an interactive
-    graph view with community colors and full-text search over node metadata.
+    Writes:
+      - one .md file per node with [[wikilinks]] + YAML frontmatter (Dataview-ready)
+      - one _COMMUNITY_*.md hub note per community
+      - index.md catalog, log.md chronology, AGENTS.md schema
+      - assets/ attachment folder
+      - .obsidian/ app, graph, plugins, hotkeys config
+      - (caller may also write graph.canvas via to_canvas)
 
-    Returns the number of node notes + community notes written.
+    Open the output directory as a vault in Obsidian for graph view, backlinks,
+    and full-text search. Returns node notes + community notes written (not index/log).
     """
     out = Path(output_dir)
     out.mkdir(parents=True, exist_ok=True)
+    (out / "assets").mkdir(exist_ok=True)
+    gitkeep = out / "assets" / ".gitkeep"
+    if not gitkeep.exists():
+        gitkeep.write_text("", encoding="utf-8")
 
     node_community = _node_community_map(communities)
 
     # Map node_id → safe filename so wikilinks stay consistent.
     # Deduplicate: if two nodes produce the same filename, append a numeric suffix.
     def safe_name(label: str) -> str:
-        cleaned = re.sub(r'[\\/*?:"<>|#^[\]]', "", label.replace("\r\n", " ").replace("\r", " ").replace("\n", " ")).strip()
-        # Strip trailing .md/.mdx/.markdown so "CLAUDE.md" doesn't become "CLAUDE.md.md"
-        cleaned = re.sub(r"\.(md|mdx|qmd|markdown)$", "", cleaned, flags=re.IGNORECASE)
-        return _cap_filename(cleaned) if cleaned else "unnamed"
+        return _obsidian_note_basename(label)
 
+    # AGENTS.md / index.md / log.md are fixed scaffold filenames this function
+    # always writes (below). Reserve their stems case-insensitively up front -
+    # Windows filenames are case-insensitive - so a node label that safe_name()s
+    # to one of these exact names is auto-suffixed instead of silently colliding
+    # with the scaffold file on disk. Node-vs-node dedup below stays case-sensitive,
+    # unchanged from existing behavior.
+    _reserved_stems_lower = {"agents", "index", "log"}
     node_filename: dict[str, str] = {}
     seen_names: dict[str, int] = {}
     for node_id, data in G.nodes(data=True):
         base = safe_name(data.get("label", node_id))
-        if base in seen_names:
-            seen_names[base] += 1
+        if base in seen_names or base.lower() in _reserved_stems_lower:
+            seen_names[base] = seen_names.get(base, 0) + 1
             node_filename[node_id] = f"{base}_{seen_names[base]}"
         else:
             seen_names[base] = 0
@@ -1174,21 +1541,53 @@ def to_obsidian(
         (out / fname).write_text("\n".join(lines), encoding="utf-8")  # nosec
         community_notes_written += 1
 
-    # Improvement 4: write .obsidian/graph.json to color nodes by community in graph view
+    # --- Karpathy LLM Wiki layer: index, schema, log ---
+    (out / "AGENTS.md").write_text(_obsidian_schema_md(), encoding="utf-8")  # nosec
+    (out / "index.md").write_text(
+        _obsidian_index_md(G, communities, community_labels, node_filename, node_community),
+        encoding="utf-8",
+    )  # nosec
+    note_total = G.number_of_nodes() + community_notes_written
+    _append_obsidian_log(
+        out / "log.md",
+        "export",
+        "Obsidian vault regenerate",
+        f"{note_total} notes ({G.number_of_nodes()} entities + {community_notes_written} communities).",
+    )
+
+    # --- .obsidian/ config (graph view, attachments, plugins, hotkeys) ---
+    # Policy: graph.json's color-groups are derived from the current communities/
+    # labels (same regenerate-every-run contract as the node/community articles
+    # above), so it keeps being rewritten unconditionally. app.json, core-plugins
+    # .json, community-plugins.json, and hotkeys.json are one-time bootstrap
+    # defaults a user is expected to customize directly in Obsidian afterward
+    # (enable/disable plugins, remap hotkeys, tweak app settings) - unconditionally
+    # overwriting them every export silently destroyed that customization. They
+    # now follow the same "write only if absent" guard already used below for
+    # appearance.json, so a fresh vault still gets sensible recommended defaults
+    # but an existing, user-edited vault's settings survive re-export.
     obsidian_dir = out / ".obsidian"
     obsidian_dir.mkdir(exist_ok=True)
-    graph_config = {
-        "colorGroups": [
-            {
-                "query": f"tag:#community/{label.replace(' ', '_')}",
-                "color": {"a": 1, "rgb": int(COMMUNITY_COLORS[cid % len(COMMUNITY_COLORS)].lstrip('#'), 16)}
-            }
-            for cid, label in sorted((community_labels or {}).items())
-        ]
-    }
-    (obsidian_dir / "graph.json").write_text(json.dumps(graph_config, indent=2), encoding="utf-8")  # nosec
+    (obsidian_dir / "graph.json").write_text(
+        json.dumps(_obsidian_graph_config(community_labels), indent=2), encoding="utf-8"
+    )  # nosec
+    for _fname, _config_factory in (
+        ("app.json", _obsidian_app_config),
+        ("core-plugins.json", _obsidian_core_plugins),
+        ("community-plugins.json", _obsidian_community_plugins),
+        ("hotkeys.json", _obsidian_hotkeys),
+    ):
+        _path = obsidian_dir / _fname
+        if not _path.exists():
+            _path.write_text(json.dumps(_config_factory(), indent=2), encoding="utf-8")  # nosec
+    # Appearance: leave defaults; avoid overriding user themes on re-export if present
+    appearance_path = obsidian_dir / "appearance.json"
+    if not appearance_path.exists():
+        appearance_path.write_text(
+            json.dumps({"accentColor": ""}, indent=2), encoding="utf-8"
+        )  # nosec
 
-    return G.number_of_nodes() + community_notes_written
+    return note_total
 
 
 def to_canvas(

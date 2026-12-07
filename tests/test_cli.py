@@ -351,6 +351,28 @@ def test_watch_rebuild(tmp_path, monkeypatch, capsys):
             raise AssertionError("cluster() should be skipped")
         return {0: sorted(graph.nodes())}
     monkeypatch.setattr(cluster_mod, "cluster", cluster_once); monkeypatch.setattr(cluster_mod, "score_all", lambda _g, comm: {cid: 1.0 for cid in comm}); assert _rebuild_code(root) and _rebuild_code(root) and calls["n"] == 1
+    monkeypatch.undo()
+    # .graph3d_analysis.json staleness regression (#stale-communities): the
+    # sidecar must be (re)written with full current-node coverage whenever
+    # _rebuild_code actually clusters, both when topology changes with a
+    # stale-but-present sidecar and when the sidecar is missing outright on
+    # an otherwise-unchanged topology (same_topology fast-path guard).
+    stale_root = tmp_path / "analysis-refresh"; stale_root.mkdir(); (stale_root / "m1.py").write_text("def one():\n    return two()\n\ndef two():\n    return 1\n", encoding="utf-8")
+    assert _rebuild_code(stale_root, acquire_lock=False)
+    stale_out = stale_root / "graph3d-out"; analysis_path = stale_out / ".graph3d_analysis.json"; assert analysis_path.exists()
+    first_node_ids = {str(n["id"]) for n in json.loads((stale_out / "graph.json").read_text(encoding="utf-8"))["nodes"]}
+    first_analysis = json.loads(analysis_path.read_text(encoding="utf-8"))
+    assert all(k in first_analysis for k in ("communities", "cohesion", "gods", "surprises", "questions"))
+    assert {str(n) for members in first_analysis["communities"].values() for n in members} == first_node_ids
+    analysis_path.write_text(json.dumps({"communities": {"0": [sorted(first_node_ids)[0]]}, "cohesion": {"0": 0.1}, "gods": [], "surprises": [], "questions": []}), encoding="utf-8")
+    (stale_root / "m2.py").write_text("from m1 import one\n\ndef three():\n    return one()\n", encoding="utf-8")
+    assert _rebuild_code(stale_root, acquire_lock=False)
+    second_node_ids = {str(n["id"]) for n in json.loads((stale_out / "graph.json").read_text(encoding="utf-8"))["nodes"]}
+    second_covered = {str(n) for members in json.loads(analysis_path.read_text(encoding="utf-8"))["communities"].values() for n in members}
+    assert second_covered == second_node_ids and len(second_node_ids) > len(first_node_ids)
+    analysis_path.unlink(); assert _rebuild_code(stale_root, acquire_lock=False) and analysis_path.exists()
+    third_covered = {str(n) for members in json.loads(analysis_path.read_text(encoding="utf-8"))["communities"].values() for n in members}
+    assert third_covered == second_node_ids
     for kwargs, expected in [({"force": False, "existing_data": _shrink(100), "new_data": _shrink(80)}, False), ({"force": True, "existing_data": _shrink(100), "new_data": _shrink(1)}, True), ({"force": False, "existing_data": _shrink(100), "new_data": _shrink(80), "had_explicit_deletions": True}, True), ({"force": False, "existing_data": {}, "new_data": _shrink(50)}, True), ({"force": False, "existing_data": _shrink(50), "new_data": _shrink(60)}, True)]:
         assert _check_shrink(**kwargs) is expected
     assert "Refusing to overwrite" in capsys.readouterr().err

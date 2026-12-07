@@ -636,7 +636,11 @@ def _rebuild_code(
                 )
             except Exception:
                 same_topology = False
-            if same_topology:
+            # Only take the fast path when .graph3d_analysis.json already exists:
+            # if it is missing, fall through to the clustering path below so a
+            # repo that never had (or lost) its analysis sidecar gets one on the
+            # very next update instead of the fast path skipping it forever (#1).
+            if same_topology and (out / ".graph3d_analysis.json").exists():
                 try:
                     from graph3d.detect import save_manifest
                     save_manifest(detected["files"], kind="ast")
@@ -675,7 +679,9 @@ def _rebuild_code(
         json_written = to_json(G, communities, str(graph_tmp), force=True, built_at_commit=commit)
         if not json_written:
             return False
-        candidate_graph_data = json.loads(graph_tmp.read_text(encoding="utf-8"))
+        candidate_graph_text = graph_tmp.read_text(encoding="utf-8")
+        candidate_graph_data = json.loads(candidate_graph_text)
+        graph_tmp.unlink(missing_ok=True)
         same_graph = False
         same_report = False
         if existing_graph.exists():
@@ -693,20 +699,82 @@ def _rebuild_code(
             same_report = _report_for_compare(old_report) == _report_for_compare(report)
         no_change = same_graph and same_report
         if no_change:
-            graph_tmp.unlink(missing_ok=True)
-            print("[graph3d watch] No code-graph changes detected; graph.json/GRAPH_REPORT.md left untouched.")
+            print("[graph3d watch] No code-graph content changes detected; graph.json/GRAPH_REPORT.md "
+                  "content unchanged (republished below for a coherent snapshot alongside the refreshed "
+                  "analysis sidecar).")
         else:
             if not _check_shrink(
                 force, existing_graph_data, candidate_graph_data,
-                tmp=graph_tmp,
                 had_explicit_deletions=bool(deleted_paths),
             ):
                 return False
             from graph3d.export import backup_if_protected as _backup
             _backup(out)
-            graph_tmp.replace(existing_graph)
-            report_path.write_text(report, encoding="utf-8")
-            labels_file.write_text(labels_json, encoding="utf-8")
+
+        # .graph3d_analysis.json is recomputed every clustering run (this branch
+        # is unreachable when no_cluster=True) regardless of no_change above:
+        # export/wiki/obsidian read it independently of graph.json, and
+        # community labels/gods/surprises/questions can differ even when the
+        # exported graph structure is canonically identical. Without this, the
+        # sidecar silently freezes at whatever a one-time full extraction
+        # produced while graph.json keeps growing via `update`, so community
+        # coverage drifts further from 100% every run.
+        analysis_path = out / ".graph3d_analysis.json"
+        analysis = {
+            "communities": {str(k): v for k, v in communities.items()},
+            "cohesion": {str(k): v for k, v in cohesion.items()},
+            "gods": gods,
+            "surprises": surprises,
+            "questions": questions,
+        }
+        analysis_text = json.dumps(analysis, indent=2, ensure_ascii=False)
+
+        # publish_bundle is now the single authoritative write for graph.json +
+        # GRAPH_REPORT.md + .graph3d_analysis.json: it is the only code path that
+        # touches these three files (no more direct write_text/replace calls
+        # followed by a separate best-effort identity-recording call). It also
+        # records one bundle_hash/generation_id/current.json pointer tying the
+        # three together - the "shared snapshot/run hash" a third-party reader
+        # (or an external adapter publishing its own bundle into a different
+        # output_dir) can rely on instead of independently re-deriving
+        # coverage/freshness per file. A failure here - including
+        # SnapshotConcurrencyError if something other than this mechanism
+        # modified one of these files since the last publish - propagates to
+        # this function's own outer except/return False instead of being
+        # swallowed, so callers never see a "successful" rebuild that actually
+        # left graph.json/report/analysis incoherent with each other.
+        #
+        # _rebuild_code is the one continuously-rerunning, authoritative owner
+        # of these specific three derived/computed files - unlike wiki.html or
+        # an adopted legacy tool's graph.json, nothing here is a precious,
+        # hand-edited artifact a human is expected to preserve between
+        # automated runs (that role belongs to .graph3d_labels.json, which
+        # stays outside this bundle). So this call supplies expected_files
+        # with each file's CURRENT on-disk hash (None if absent), the
+        # documented deliberate-caller-contract mechanism for adopting/
+        # superseding whatever is presently there. This keeps owned-file
+        # drift protection fully active against a genuine concurrent external
+        # race (anything that changes these files between this read and the
+        # lock-protected validation below still raises), while letting
+        # _rebuild_code's own repeated republish of its own derived output
+        # always proceed - which is exactly what's needed to fix the
+        # pre-existing stale-.graph3d_analysis.json regression this function
+        # already guards against (see test_watch_rebuild).
+        from graph3d.snapshot import publish_bundle, _file_sha256_or_none
+        publish_bundle(
+            out,
+            {
+                "graph.json": candidate_graph_text,
+                "GRAPH_REPORT.md": report,
+                ".graph3d_analysis.json": analysis_text,
+            },
+            expected_files={
+                "graph.json": _file_sha256_or_none(existing_graph),
+                "GRAPH_REPORT.md": _file_sha256_or_none(report_path),
+                ".graph3d_analysis.json": _file_sha256_or_none(analysis_path),
+            },
+        )
+        labels_file.write_text(labels_json, encoding="utf-8")
 
         try:
             from graph3d.detect import save_manifest

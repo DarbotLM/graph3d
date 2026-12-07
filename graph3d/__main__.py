@@ -1915,14 +1915,17 @@ def main() -> None:
             sys.exit(1)
     elif cmd == "query":
         if len(sys.argv) < 3:
-            print("Usage: graph3d query \"<question>\" [--dfs] [--context C] [--budget N] [--graph path]", file=sys.stderr)
+            print("Usage: graph3d query \"<question>\" [--dfs] [--context C] [--budget N] [--depth N] [--format text|json] [--graph path]", file=sys.stderr)
             sys.exit(1)
         from graph3d.serve import _query_graph_text
         from graph3d.security import sanitize_label
+        from graph3d.mcp_contracts import SCHEMA_VERSION as _SCHEMA_VERSION
         from networkx.readwrite import json_graph
         question = sys.argv[2]
         use_dfs = "--dfs" in sys.argv
         budget = 2000
+        depth = 2
+        output_format = "text"
         graph_path = _default_graph_path()
         context_filters: list[str] = []
         args = sys.argv[3:]
@@ -1942,16 +1945,39 @@ def main() -> None:
                     print(f"error: --budget must be an integer", file=sys.stderr)
                     sys.exit(1)
                 i += 1
+            elif args[i] == "--depth" and i + 1 < len(args):
+                try:
+                    depth = int(args[i + 1])
+                except ValueError:
+                    print("error: --depth must be an integer", file=sys.stderr)
+                    sys.exit(1)
+                i += 2
+            elif args[i].startswith("--depth="):
+                try:
+                    depth = int(args[i].split("=", 1)[1])
+                except ValueError:
+                    print("error: --depth must be an integer", file=sys.stderr)
+                    sys.exit(1)
+                i += 1
             elif args[i] == "--context" and i + 1 < len(args):
                 context_filters.append(args[i + 1])
                 i += 2
             elif args[i].startswith("--context="):
                 context_filters.append(args[i].split("=", 1)[1])
                 i += 1
+            elif args[i] == "--format" and i + 1 < len(args):
+                output_format = args[i + 1]
+                i += 2
+            elif args[i].startswith("--format="):
+                output_format = args[i].split("=", 1)[1]
+                i += 1
             elif args[i] == "--graph" and i + 1 < len(args):
                 graph_path = args[i + 1]; i += 2
             else:
                 i += 1
+        if output_format not in ("text", "json"):
+            print(f"error: --format must be 'text' or 'json', got {output_format!r}", file=sys.stderr)
+            sys.exit(1)
         gp = Path(graph_path).resolve()
         if not gp.exists():
             print(f"error: graph file not found: {gp}", file=sys.stderr)
@@ -1973,24 +1999,35 @@ def main() -> None:
         except Exception as exc:
             print(f"error: could not load graph: {exc}", file=sys.stderr)
             sys.exit(1)
-        print(
-            _query_graph_text(
-                G,
-                question,
-                mode="dfs" if use_dfs else "bfs",
-                depth=2,
-                token_budget=budget,
-                context_filters=context_filters,
-            )
+        query_mode = "dfs" if use_dfs else "bfs"
+        answer = _query_graph_text(
+            G,
+            question,
+            mode=query_mode,
+            depth=depth,
+            token_budget=budget,
+            context_filters=context_filters,
         )
+        if output_format == "json":
+            print(json.dumps({
+                "schema_version": _SCHEMA_VERSION,
+                "question": question,
+                "mode": query_mode,
+                "depth": depth,
+                "answer": answer,
+            }))
+        else:
+            print(answer)
     elif cmd == "affected":
         if len(sys.argv) < 3:
-            print("Usage: graph3d affected \"<node-or-label>\" [--relation R] [--depth N] [--graph path]", file=sys.stderr)
+            print("Usage: graph3d affected \"<node-or-label>\" [--relation R] [--depth N] [--format text|json] [--graph path]", file=sys.stderr)
             sys.exit(1)
         from graph3d.affected import DEFAULT_AFFECTED_RELATIONS, format_affected, load_graph
+        from graph3d.mcp_contracts import SCHEMA_VERSION as _SCHEMA_VERSION
         query = sys.argv[2]
         graph_path = "graph3d-out/graph.json"
         depth = 2
+        output_format = "text"
         relations: list[str] = []
         args = sys.argv[3:]
         i = 0
@@ -2021,8 +2058,17 @@ def main() -> None:
             elif args[i].startswith("--relation="):
                 relations.append(args[i].split("=", 1)[1])
                 i += 1
+            elif args[i] == "--format" and i + 1 < len(args):
+                output_format = args[i + 1]
+                i += 2
+            elif args[i].startswith("--format="):
+                output_format = args[i].split("=", 1)[1]
+                i += 1
             else:
                 i += 1
+        if output_format not in ("text", "json"):
+            print(f"error: --format must be 'text' or 'json', got {output_format!r}", file=sys.stderr)
+            sys.exit(1)
         gp = Path(graph_path).resolve()
         if not gp.exists():
             print(f"error: graph file not found: {gp}", file=sys.stderr)
@@ -2035,14 +2081,23 @@ def main() -> None:
         except Exception as exc:
             print(f"error: could not load graph: {exc}", file=sys.stderr)
             sys.exit(1)
-        print(
-            format_affected(
-                graph,
-                query,
-                relations=relations or DEFAULT_AFFECTED_RELATIONS,
-                depth=depth,
-            )
+        used_relations = relations or DEFAULT_AFFECTED_RELATIONS
+        answer = format_affected(
+            graph,
+            query,
+            relations=used_relations,
+            depth=depth,
         )
+        if output_format == "json":
+            print(json.dumps({
+                "schema_version": _SCHEMA_VERSION,
+                "query": query,
+                "depth": depth,
+                "relations": list(used_relations),
+                "answer": answer,
+            }))
+        else:
+            print(answer)
     elif cmd == "save-result":
         # graph3d save-result --question Q --answer A --type T [--nodes N1 N2 ...]
         import argparse as _ap
@@ -2064,18 +2119,36 @@ def main() -> None:
         print(f"Saved to {out}")
     elif cmd == "path":
         if len(sys.argv) < 4:
-            print("Usage: graph3d path \"<source>\" \"<target>\" [--graph path]", file=sys.stderr)
+            print("Usage: graph3d path \"<source>\" \"<target>\" [--format text|json] [--graph path]", file=sys.stderr)
             sys.exit(1)
         from graph3d.serve import _score_nodes
+        from graph3d.mcp_contracts import SCHEMA_VERSION as _SCHEMA_VERSION
         from networkx.readwrite import json_graph
         import networkx as _nx
         source_label = sys.argv[2]
         target_label = sys.argv[3]
         graph_path = _default_graph_path()
+        output_format = "text"
         args = sys.argv[4:]
-        for i, a in enumerate(args):
-            if a == "--graph" and i + 1 < len(args):
+        i = 0
+        while i < len(args):
+            if args[i] == "--graph" and i + 1 < len(args):
                 graph_path = args[i + 1]
+                i += 2
+            elif args[i].startswith("--graph="):
+                graph_path = args[i].split("=", 1)[1]
+                i += 1
+            elif args[i] == "--format" and i + 1 < len(args):
+                output_format = args[i + 1]
+                i += 2
+            elif args[i].startswith("--format="):
+                output_format = args[i].split("=", 1)[1]
+                i += 1
+            else:
+                i += 1
+        if output_format not in ("text", "json"):
+            print(f"error: --format must be 'text' or 'json', got {output_format!r}", file=sys.stderr)
+            sys.exit(1)
         gp = Path(graph_path).resolve()
         if not gp.exists():
             print(f"error: graph file not found: {gp}", file=sys.stderr)
@@ -2121,9 +2194,20 @@ def main() -> None:
         try:
             path_nodes = _nx.shortest_path(G.to_undirected(as_view=True), src_nid, tgt_nid)
         except (_nx.NetworkXNoPath, _nx.NodeNotFound):
-            print(f"No path found between '{source_label}' and '{target_label}'.")
+            if output_format == "json":
+                print(json.dumps({
+                    "schema_version": _SCHEMA_VERSION,
+                    "source": source_label,
+                    "target": target_label,
+                    "hops": 0,
+                    "path": [],
+                    "found": False,
+                }))
+            else:
+                print(f"No path found between '{source_label}' and '{target_label}'.")
             sys.exit(0)
         hops = len(path_nodes) - 1
+        labels = [str(G.nodes[n].get("label", n)) for n in path_nodes]
         segments = []
         from graph3d.build import edge_data
         for i in range(len(path_nodes) - 1):
@@ -2144,20 +2228,48 @@ def main() -> None:
                 segments.append(f"--{rel}{conf_str}--> {G.nodes[v].get('label', v)}")
             else:
                 segments.append(f"<--{rel}{conf_str}-- {G.nodes[v].get('label', v)}")
-        print(f"Shortest path ({hops} hops):\n  " + " ".join(segments))
+        if output_format == "json":
+            print(json.dumps({
+                "schema_version": _SCHEMA_VERSION,
+                "source": source_label,
+                "target": target_label,
+                "hops": hops,
+                "path": labels,
+                "found": True,
+            }))
+        else:
+            print(f"Shortest path ({hops} hops):\n  " + " ".join(segments))
 
     elif cmd == "explain":
         if len(sys.argv) < 3:
-            print("Usage: graph3d explain \"<node>\" [--graph path]", file=sys.stderr)
+            print("Usage: graph3d explain \"<node>\" [--format text|json] [--graph path]", file=sys.stderr)
             sys.exit(1)
         from graph3d.serve import _find_node
+        from graph3d.mcp_contracts import SCHEMA_VERSION as _SCHEMA_VERSION
         from networkx.readwrite import json_graph
         label = sys.argv[2]
         graph_path = _default_graph_path()
+        output_format = "text"
         args = sys.argv[3:]
-        for i, a in enumerate(args):
-            if a == "--graph" and i + 1 < len(args):
+        i = 0
+        while i < len(args):
+            if args[i] == "--graph" and i + 1 < len(args):
                 graph_path = args[i + 1]
+                i += 2
+            elif args[i].startswith("--graph="):
+                graph_path = args[i].split("=", 1)[1]
+                i += 1
+            elif args[i] == "--format" and i + 1 < len(args):
+                output_format = args[i + 1]
+                i += 2
+            elif args[i].startswith("--format="):
+                output_format = args[i].split("=", 1)[1]
+                i += 1
+            else:
+                i += 1
+        if output_format not in ("text", "json"):
+            print(f"error: --format must be 'text' or 'json', got {output_format!r}", file=sys.stderr)
+            sys.exit(1)
         gp = Path(graph_path).resolve()
         if not gp.exists():
             print(f"error: graph file not found: {gp}", file=sys.stderr)
@@ -2174,16 +2286,26 @@ def main() -> None:
             G = json_graph.node_link_graph(_raw)
         matches = _find_node(G, label)
         if not matches:
-            print(f"No node matching '{label}' found.")
+            if output_format == "json":
+                print(json.dumps({
+                    "schema_version": _SCHEMA_VERSION,
+                    "concept": label,
+                    "found": False,
+                    "answer": f"No node matching '{label}' found.",
+                }))
+            else:
+                print(f"No node matching '{label}' found.")
             sys.exit(0)
         nid = matches[0]
         d = G.nodes[nid]
-        print(f"Node: {d.get('label', nid)}")
-        print(f"  ID:        {nid}")
-        print(f"  Source:    {d.get('source_file', '')} {d.get('source_location', '')}".rstrip())
-        print(f"  Type:      {d.get('file_type', '')}")
-        print(f"  Community: {d.get('community', '')}")
-        print(f"  Degree:    {G.degree(nid)}")
+        lines = [
+            f"Node: {d.get('label', nid)}",
+            f"  ID:        {nid}",
+            f"  Source:    {d.get('source_file', '')} {d.get('source_location', '')}".rstrip(),
+            f"  Type:      {d.get('file_type', '')}",
+            f"  Community: {d.get('community', '')}",
+            f"  Degree:    {G.degree(nid)}",
+        ]
         from graph3d.build import edge_data
         connections: list[tuple[str, str, dict]] = []  # (direction, neighbor_id, edge_data)
         for nb in G.successors(nid):
@@ -2191,15 +2313,25 @@ def main() -> None:
         for nb in G.predecessors(nid):
             connections.append(("in", nb, edge_data(G, nb, nid)))
         if connections:
-            print(f"\nConnections ({len(connections)}):")
+            lines.append(f"\nConnections ({len(connections)}):")
             connections.sort(key=lambda c: G.degree(c[1]), reverse=True)
             for direction, nb, edata in connections[:20]:
                 rel = edata.get("relation", "")
                 conf = edata.get("confidence", "")
                 arrow = "-->" if direction == "out" else "<--"
-                print(f"  {arrow} {G.nodes[nb].get('label', nb)} [{rel}] [{conf}]")
+                lines.append(f"  {arrow} {G.nodes[nb].get('label', nb)} [{rel}] [{conf}]")
             if len(connections) > 20:
-                print(f"  ... and {len(connections) - 20} more")
+                lines.append(f"  ... and {len(connections) - 20} more")
+        if output_format == "json":
+            print(json.dumps({
+                "schema_version": _SCHEMA_VERSION,
+                "concept": label,
+                "found": True,
+                "answer": "\n".join(lines),
+            }))
+        else:
+            for line in lines:
+                print(line)
 
     elif cmd == "diagnose":
         subcmd = sys.argv[2] if len(sys.argv) > 2 else ""
@@ -2425,6 +2557,54 @@ def main() -> None:
         _backup(out)
         to_json(G, communities, str(out / "graph.json"))
         labels_path.write_text(json.dumps({str(k): v for k, v in labels.items()}, ensure_ascii=False), encoding="utf-8")
+        # Keep .graph3d_analysis.json in sync with the communities just
+        # recomputed above - this is the authoritative no-LLM way to
+        # regenerate community data referenced by the "cluster-only ." hint
+        # in the export command's stale-analysis guard below; previously
+        # cluster-only recomputed communities in-memory for GRAPH_REPORT.md
+        # but never persisted them here, so the sidecar stayed stale even
+        # after running the documented fix command.
+        _analysis = {
+            "communities": {str(k): v for k, v in communities.items()},
+            "cohesion": {str(k): v for k, v in cohesion.items()},
+            "gods": gods,
+            "surprises": surprises,
+            "questions": questions,
+        }
+        (out / ".graph3d_analysis.json").write_text(
+            json.dumps(_analysis, indent=2, ensure_ascii=False), encoding="utf-8"
+        )
+
+        # Authoritative publish of the three flat files just written/confirmed
+        # above. write_flat_files=True (not the previous best-effort, identity-
+        # only write_flat_files=False) makes this call itself re-validate and
+        # re-write graph.json/GRAPH_REPORT.md/.graph3d_analysis.json under the
+        # bundle lock, so the generation manifest coherently covers all three
+        # and owned-file drift protection is actually active for them. Like
+        # watch.py's _rebuild_code, cluster-only is the authoritative,
+        # continuously-rerunnable owner of these three derived files (not a
+        # precious hand-edited surface - that is .graph3d_labels.json, kept
+        # outside this bundle), so expected_files self-acknowledges whatever
+        # is currently on disk (just written by this same run moments ago),
+        # which lets this call's own republish always proceed while still
+        # raising if some genuinely concurrent writer changed one of these
+        # paths between that write and this validation. A failure here is no
+        # longer swallowed - cluster-only must not report success while
+        # leaving graph.json/report/analysis incoherent with each other.
+        from graph3d.snapshot import publish_bundle as _publish_bundle, _file_sha256_or_none as _hash_or_none
+        _publish_bundle(
+            out,
+            {
+                "graph.json": (out / "graph.json").read_text(encoding="utf-8"),
+                "GRAPH_REPORT.md": (out / "GRAPH_REPORT.md").read_text(encoding="utf-8"),
+                ".graph3d_analysis.json": (out / ".graph3d_analysis.json").read_text(encoding="utf-8"),
+            },
+            expected_files={
+                "graph.json": _hash_or_none(out / "graph.json"),
+                "GRAPH_REPORT.md": _hash_or_none(out / "GRAPH_REPORT.md"),
+                ".graph3d_analysis.json": _hash_or_none(out / ".graph3d_analysis.json"),
+            },
+        )
 
         # Mirror watch.py pattern: gate to_html so core outputs (graph.json +
         # GRAPH_REPORT.md) always land. Honor --no-viz explicitly; otherwise
@@ -2446,16 +2626,30 @@ def main() -> None:
                 print(f"Done - {len(communities)} communities. GRAPH_REPORT.md and graph.json updated.")
 
     elif cmd == "update":
+        from graph3d.mcp_contracts import SCHEMA_VERSION as _SCHEMA_VERSION
         force = os.environ.get("GRAPH3D_FORCE", "").lower() in ("1", "true", "yes")
         no_cluster = False
+        output_format = "text"
         args = sys.argv[2:]
         watch_arg: str | None = None
-        for a in args:
+        i = 0
+        while i < len(args):
+            a = args[i]
             if a == "--force":
                 force = True
+                i += 1
                 continue
             if a == "--no-cluster":
                 no_cluster = True
+                i += 1
+                continue
+            if a == "--format" and i + 1 < len(args):
+                output_format = args[i + 1]
+                i += 2
+                continue
+            if a.startswith("--format="):
+                output_format = a.split("=", 1)[1]
+                i += 1
                 continue
             if a.startswith("-"):
                 print(f"error: unknown update option: {a}", file=sys.stderr)
@@ -2464,6 +2658,11 @@ def main() -> None:
                 print("error: update accepts at most one path argument", file=sys.stderr)
                 sys.exit(2)
             watch_arg = a
+            i += 1
+
+        if output_format not in ("text", "json"):
+            print(f"error: --format must be 'text' or 'json', got {output_format!r}", file=sys.stderr)
+            sys.exit(2)
 
         if watch_arg is not None:
             watch_path = Path(watch_arg)
@@ -2475,15 +2674,41 @@ def main() -> None:
             else:
                 watch_path = Path(".")
         if not watch_path.exists():
-            print(f"error: path not found: {watch_path}", file=sys.stderr)
+            if output_format == "json":
+                print(json.dumps({
+                    "schema_version": _SCHEMA_VERSION,
+                    "ok": False,
+                    "message": f"path not found: {watch_path}",
+                }))
+            else:
+                print(f"error: path not found: {watch_path}", file=sys.stderr)
             sys.exit(1)
         from graph3d.watch import _rebuild_code
-        print(f"Re-extracting code files in {watch_path} (no LLM needed)...")
+        if output_format != "json":
+            print(f"Re-extracting code files in {watch_path} (no LLM needed)...")
         # Interactive CLI: block on the per-repo lock rather than skip, so the
         # user sees their explicit `graph3d update` complete instead of
         # exiting silently when a hook-driven rebuild happens to be running.
-        ok = _rebuild_code(watch_path, force=force, no_cluster=no_cluster, block_on_lock=True)
-        if ok:
+        if output_format == "json":
+            # _rebuild_code prints its own progress lines straight to stdout
+            # (used verbatim by the interactive text-mode case below); a JSON
+            # consumer like the SDK's CLI dispatch parses stdout as a single
+            # JSON document, so those lines must not land on stdout here.
+            import contextlib
+            with contextlib.redirect_stdout(sys.stderr):
+                ok = _rebuild_code(watch_path, force=force, no_cluster=no_cluster, block_on_lock=True)
+        else:
+            ok = _rebuild_code(watch_path, force=force, no_cluster=no_cluster, block_on_lock=True)
+        if output_format == "json":
+            message = (
+                "Code graph updated."
+                if ok
+                else "Nothing to update or rebuild failed - check output above."
+            )
+            print(json.dumps({"schema_version": _SCHEMA_VERSION, "ok": ok, "message": message}))
+            if not ok:
+                sys.exit(1)
+        elif ok:
             print("Code graph updated. For doc/paper/image changes run /graph3d --update in your AI assistant.")
             if not (
                 os.environ.get("GEMINI_API_KEY")
@@ -2852,14 +3077,24 @@ def main() -> None:
 
         # Fallback: graph.json carries the per-node community as a node attribute
         # (`to_json` writes it on every node). The analysis sidecar is the
-        # canonical source — but the post-commit / watch rebuild path doesn't
-        # regenerate it, and `extract` may have its temp files cleaned up. When
-        # that happens, `graph3d export html` previously bailed with
-        # "Single community - aggregated view not useful." even though the
-        # per-node attribute had the right data all along. Reconstruct from
-        # the graph itself so downstream subcommands (html, obsidian, wiki,
-        # svg, graphml, neo4j) don't silently produce a degraded artifact.
-        if not communities:
+        # canonical source — but older graph3d-out directories may carry an
+        # analysis.json from before `update`/`cluster-only` started refreshing
+        # it on every run (or one edited/copied in from elsewhere), so it can
+        # be either completely empty OR non-empty but only covering a small,
+        # stale fraction of the current graph (e.g. a sidecar recorded when
+        # the graph had a fraction of today's nodes). Either way `graph3d
+        # export html` previously bailed with "Single community - aggregated
+        # view not useful." or silently rendered a mostly-uncommunitied graph,
+        # even though the per-node attribute had the current data all along.
+        # Compare sidecar coverage against live per-node attribute coverage
+        # and prefer whichever actually covers more of today's graph. This is
+        # read-only (never writes analysis.json back), so it cannot race a
+        # concurrent publisher — `graph3d update .` / `cluster-only` remain
+        # the one source of truth for persisting a refreshed sidecar.
+        node_ids = {str(n) for n in G.nodes()}
+        sidecar_covered = {str(n) for members in communities.values() for n in members} & node_ids
+        sidecar_coverage = (len(sidecar_covered) / len(node_ids)) if node_ids else 1.0
+        if sidecar_coverage < 0.5:
             reconstructed: dict[int, list[str]] = {}
             for node_id, data in G.nodes(data=True):
                 cid_raw = data.get("community")
@@ -2870,7 +3105,8 @@ def main() -> None:
                 except (TypeError, ValueError):
                     continue
                 reconstructed.setdefault(cid, []).append(str(node_id))
-            if reconstructed:
+            reconstructed_covered = {n for members in reconstructed.values() for n in members}
+            if reconstructed and len(reconstructed_covered) > len(sidecar_covered):
                 communities = reconstructed
 
         labels: dict[int, str] = {}
@@ -3579,6 +3815,31 @@ def main() -> None:
             },
         }
         analysis_path.write_text(json.dumps(analysis, indent=2), encoding="utf-8")
+
+        # Authoritative publish of graph.json + .graph3d_analysis.json (extract's
+        # main path writes no GRAPH_REPORT.md). write_flat_files=True makes this
+        # the actual re-validating writer (under the bundle lock) rather than a
+        # best-effort, swallowed identity recording - matching watch.py's
+        # _rebuild_code and cluster-only. expected_files self-acknowledges the
+        # current on-disk state (just written by this same run moments ago),
+        # the documented contract for a caller that is itself the authoritative,
+        # continuously-rerunnable owner of these derived files, so this call's
+        # own republish always proceeds while a genuinely concurrent external
+        # writer touching either path between that write and this validation
+        # still raises. A failure here is no longer swallowed.
+        from graph3d.snapshot import publish_bundle as _publish_bundle2, _file_sha256_or_none as _hash_or_none2
+        _publish_bundle2(
+            graph3d_out,
+            {
+                "graph.json": graph_json_path.read_text(encoding="utf-8"),
+                ".graph3d_analysis.json": analysis_path.read_text(encoding="utf-8"),
+            },
+            expected_files={
+                "graph.json": _hash_or_none2(graph_json_path),
+                ".graph3d_analysis.json": _hash_or_none2(analysis_path),
+            },
+        )
+
         try:
             _save_manifest(_manifest_files, manifest_path=str(manifest_path), kind="both")
         except Exception as exc:

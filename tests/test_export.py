@@ -385,10 +385,27 @@ def test_cli_export_and_commands(tmp_path: Path) -> None:
         if not (actual_cids & label_cids):
             failures.append(f"cluster-only remap orphaned labels: labels={final_labels}, cids={actual_cids}")
 
+    stale_cluster_dir = tmp_path / "cluster-only-stale-analysis"
+    stale_cluster_dir.mkdir()
+    stale_out = _make_cli_graph(stale_cluster_dir)
+    stale_node_ids = {str(n["id"]) for n in json.loads((stale_out / "graph.json").read_text(encoding="utf-8")).get("nodes", [])}
+    _write_stale_partial_analysis(stale_out)
+    result = _run(["cluster-only", ".", "--no-viz"], stale_cluster_dir)
+    if result.returncode != 0:
+        failures.append(f"cluster-only stale-analysis refresh failed: {result.stderr}")
+    else:
+        refreshed = json.loads((stale_out / ".graph3d_analysis.json").read_text(encoding="utf-8"))
+        if not all(k in refreshed for k in ("communities", "cohesion", "gods", "surprises", "questions")):
+            failures.append(f"cluster-only did not write full analysis shape: {sorted(refreshed.keys())}")
+        covered = {str(n) for members in refreshed["communities"].values() for n in members}
+        if covered != stale_node_ids:
+            failures.append(f"cluster-only left stale analysis.json uncorrected: covered={len(covered)}, expected={len(stale_node_ids)}")
+
     fallback_cases = [
         ("fallback sidecar absent", lambda out: (out / ".graph3d_analysis.json").unlink(), True),
         ("fallback count", lambda out: (out / ".graph3d_analysis.json").unlink(), True),
         ("fallback no community", _strip_community_and_remove_analysis, False),
+        ("fallback stale partial sidecar", _write_stale_partial_analysis, True),
     ]
     for name, mutate, require_html in fallback_cases:
         case_dir = tmp_path / name.replace(" ", "-")
@@ -500,6 +517,29 @@ def _strip_community_and_remove_analysis(out: Path) -> None:
     for node in data.get("nodes", []):
         node.pop("community", None)
     graph_path.write_text(json.dumps(data), encoding="utf-8")
+
+
+def _write_stale_partial_analysis(out: Path) -> None:
+    """Simulate the reported staleness bug: a non-empty sidecar left over
+    from an earlier, much smaller graph that now covers only a sliver of
+    the current node set (e.g. 26 communities covering 228/7135 nodes).
+    Unlike the other fallback_cases mutators this does NOT delete the
+    sidecar or strip per-node community - the sidecar is present and
+    well-formed, just drastically out of date, so `export` must prefer the
+    live per-node community attributes over blindly trusting it.
+    """
+    graph_path = out / "graph.json"
+    data = json.loads(graph_path.read_text(encoding="utf-8"))
+    nodes = data.get("nodes", [])
+    first_id = str(nodes[0]["id"]) if nodes else "0"
+    stale = {
+        "communities": {"0": [first_id]},
+        "cohesion": {"0": 0.1},
+        "gods": [],
+        "surprises": [],
+        "questions": [],
+    }
+    (out / ".graph3d_analysis.json").write_text(json.dumps(stale), encoding="utf-8")
 
 
 def _check_cli_case(case: dict[str, Any], case_dir: Path, result: subprocess.CompletedProcess[str], failures: list[str]) -> None:

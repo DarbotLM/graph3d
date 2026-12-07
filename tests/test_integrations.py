@@ -1,6 +1,7 @@
 """Consolidated integration tests for graph3d legacy test modules."""
 from __future__ import annotations
 
+import hashlib
 import io
 import json
 import os
@@ -24,7 +25,7 @@ from graph3d.benchmark import (
     print_benchmark,
     run_benchmark,
 )
-from graph3d.build import build_from_json
+from graph3d.build import build_from_json, find_dangling_edges
 from graph3d.cluster import cluster, score_all
 from graph3d.detect import detect
 from graph3d.export import to_html, to_json, to_obsidian
@@ -42,6 +43,13 @@ from graph3d.prs import (
     format_prs_text,
 )
 from graph3d.report import generate
+from graph3d.snapshot import (
+    PublishResult,
+    SnapshotConcurrencyError,
+    publish_bundle,
+    read_current_generation,
+    read_generation_manifest,
+)
 from graph3d.transcribe import (
     VIDEO_EXTENSIONS,
     build_whisper_prompt,
@@ -212,6 +220,49 @@ def test_pipeline_end_to_end(tmp_path):
         failures.append("obsidian export should write .obsidian graph config")
     if not list(vault_path.glob("*.md")):
         failures.append("obsidian export should write markdown files")
+    # Karpathy LLM Wiki vault scaffolding
+    for rel in (
+        "index.md",
+        "log.md",
+        "AGENTS.md",
+        "assets/.gitkeep",
+        ".obsidian/app.json",
+        ".obsidian/core-plugins.json",
+        ".obsidian/community-plugins.json",
+        ".obsidian/hotkeys.json",
+    ):
+        if not (vault_path / rel).exists():
+            failures.append(f"obsidian export should write {rel}")
+    app_cfg = (vault_path / ".obsidian" / "app.json").read_text(encoding="utf-8")
+    if "attachmentFolderPath" not in app_cfg or "assets" not in app_cfg:
+        failures.append("obsidian app.json should set attachment folder to assets")
+    agents = (vault_path / "AGENTS.md").read_text(encoding="utf-8")
+    for required in ("Ingest", "Query", "Lint", "index.md", "log.md"):
+        if required not in agents:
+            failures.append(f"obsidian AGENTS.md schema missing {required}")
+    log_text = (vault_path / "log.md").read_text(encoding="utf-8")
+    if "## [" not in log_text or "export" not in log_text:
+        failures.append("obsidian log.md should have parseable export entry")
+    index_text = (vault_path / "index.md").read_text(encoding="utf-8")
+    if "Communities" not in index_text or "[[AGENTS]]" not in index_text:
+        failures.append("obsidian index.md should catalog communities and schema links")
+    # log is append-only across re-exports
+    to_obsidian(graph, communities, str(vault_path), community_labels=labels, cohesion=cohesion)
+    if (vault_path / "log.md").read_text(encoding="utf-8").count("## [") < 2:
+        failures.append("obsidian log.md should append on re-export")
+
+    # .obsidian/ static config (app/core-plugins/community-plugins/hotkeys) is a
+    # one-time bootstrap a user is expected to customize directly in Obsidian;
+    # simulate that and confirm a further re-export does not clobber it, while
+    # graph.json (genuinely graph-derived) keeps being written successfully.
+    user_marker = {"USER_EDITED_MARKER": True}
+    (vault_path / ".obsidian" / "core-plugins.json").write_text(json.dumps(user_marker), encoding="utf-8")
+    to_obsidian(graph, communities, str(vault_path), community_labels=labels, cohesion=cohesion)
+    core_plugins_after = json.loads((vault_path / ".obsidian" / "core-plugins.json").read_text(encoding="utf-8"))
+    if core_plugins_after != user_marker:
+        failures.append("obsidian re-export should not overwrite user-edited core-plugins.json")
+    if not (vault_path / ".obsidian" / "graph.json").exists():
+        failures.append("obsidian re-export should still write graph.json")
 
     rerun_graph = build_from_json(extract(code_files))
     if graph.number_of_nodes() != rerun_graph.number_of_nodes():
@@ -669,8 +720,21 @@ def test_wiki(tmp_path, capsys):
         ("god connections", "[[validate]]" in files["god"] or "[[render]]" in files["god"]),
         ("god community link", "[[Parsing Layer]]" in files["god"]),
         ("navigation footer", "[[index]]" in files["parsing"]),
+        ("log exists", (base_out / "log.md").exists()),
+        ("log parseable entry", "## [" in (base_out / "log.md").read_text(encoding="utf-8")),
     ]
     failures.extend(name for name, passed in checks if not passed)
+    # log.md survives regenerate and appends
+    to_wiki(
+        _wiki_graph(),
+        communities,
+        base_out,
+        community_labels=labels,
+        cohesion=cohesion,
+        god_nodes_data=god_nodes_data,
+    )
+    if (base_out / "log.md").read_text(encoding="utf-8").count("## [") < 2:
+        failures.append("wiki log.md should append on re-export")
 
     bad_count = to_wiki(
         _wiki_graph(),
@@ -742,6 +806,33 @@ def test_wiki(tmp_path, capsys):
     to_wiki(null_graph, {0: ["n1", "n2"]}, null_out, community_labels={0: "Parsing Layer"})
     if not (null_out / "index.md").exists():
         failures.append("community article should handle null source_file without TypeError")
+
+    # Managed file ownership and conflicts: a human hand-edit of a previously
+    # published wiki article must block the next regenerate rather than be
+    # silently clobbered, and the whole bundle (including unrelated owned
+    # files like index.md) must stay untouched when that conflict fires -
+    # to_wiki() takes no expected_files, so publish_bundle()'s default owned-
+    # file drift protection is in effect here, unlike graph3d's own machine-
+    # only graph.json/report/analysis writers.
+    hand_edited = (base_out / "Parsing_Layer.md").read_text(encoding="utf-8") + "\n\n## My own notes\nkeep this.\n"
+    (base_out / "Parsing_Layer.md").write_text(hand_edited, encoding="utf-8")
+    index_before = (base_out / "index.md").read_text(encoding="utf-8")
+    try:
+        to_wiki(
+            _wiki_graph(),
+            communities,
+            base_out,
+            community_labels=labels,
+            cohesion=cohesion,
+            god_nodes_data=god_nodes_data,
+        )
+        failures.append("re-exporting over a hand-edited wiki article should raise SnapshotConcurrencyError")
+    except SnapshotConcurrencyError:
+        pass
+    if (base_out / "Parsing_Layer.md").read_text(encoding="utf-8") != hand_edited:
+        failures.append("hand-edited wiki article must be preserved, not clobbered, on conflict")
+    if (base_out / "index.md").read_text(encoding="utf-8") != index_before:
+        failures.append("unrelated owned files must not be partially written when one owned file conflicts")
     _failures_assert(failures)
 
 
@@ -924,4 +1015,380 @@ def test_benchmark(tmp_path, monkeypatch, capsys):
     monkeypatch.setattr("graph3d.security._MAX_GRAPH_FILE_BYTES", 8)
     with pytest.raises(ValueError, match="exceeds"):
         run_benchmark(str(graph_file))
+    _failures_assert(failures)
+
+
+def test_build_from_json_legacy_entity_relationship_keys():
+    """{"entities": [...], "relationships": [...]} must build identically to {"nodes": [...], "edges": [...]}.
+
+    Covers the kg-contracts legacy-schema gap: prior to this, only the
+    "links" -> "edges" remap existed; a top-level "entities"/"relationships"
+    producer silently built an empty graph (0 nodes, 0 edges) with no error.
+    """
+    failures: list[str] = []
+    extraction = {
+        "entities": [
+            {"id": "a", "file_type": "code", "source_file": "a.py"},
+            {"id": "b", "file_type": "code", "source_file": "b.py"},
+        ],
+        "relationships": [{"source": "a", "target": "b", "relation": "calls"}],
+    }
+    G = build_from_json(extraction)
+    if G.number_of_nodes() != 2:
+        failures.append(f"expected 2 nodes from entities remap, got {G.number_of_nodes()}")
+    if G.number_of_edges() != 1:
+        failures.append(f"expected 1 edge from relationships remap, got {G.number_of_edges()}")
+
+    # "links" still takes precedence when more than one legacy key is present.
+    mixed = {
+        "entities": [{"id": "only-in-entities", "file_type": "code"}],
+        "nodes": [{"id": "a", "file_type": "code"}, {"id": "b", "file_type": "code"}],
+        "links": [{"source": "a", "target": "b", "relation": "calls"}],
+    }
+    Gm = build_from_json(mixed)
+    if set(Gm.nodes()) != {"a", "b"}:
+        failures.append(f"nodes/links should take precedence over entities, got {set(Gm.nodes())}")
+    _failures_assert(failures)
+
+
+def test_build_from_json_strict_mode_and_find_dangling_edges():
+    """strict=False (default) silently drops dangling edges unchanged; strict=True raises.
+
+    find_dangling_edges() is the shared, standalone validator a caller (such
+    as a private adapter wrapper) can use to pre-validate a "complete" graph's
+    referential integrity before calling build_from_json at all - it must
+    agree exactly with what build_from_json(strict=True) itself raises on.
+    """
+    failures: list[str] = []
+    extraction = {
+        "nodes": [{"id": "a", "file_type": "code"}],
+        "edges": [{"source": "a", "target": "missing", "relation": "calls"}],
+    }
+
+    G = build_from_json(extraction)
+    if G.number_of_nodes() != 1 or G.number_of_edges() != 0:
+        failures.append("default strict=False must keep silently skipping dangling edges")
+
+    dangling = find_dangling_edges(extraction)
+    if len(dangling) != 1 or dangling[0]["target"] != "missing":
+        failures.append(f"find_dangling_edges should report the one dangling edge, got {dangling}")
+
+    try:
+        build_from_json(extraction, strict=True)
+        failures.append("strict=True should raise ValueError on a dangling edge")
+    except ValueError as exc:
+        if "1 edge" not in str(exc):
+            failures.append(f"strict=True ValueError should mention the dangling edge count: {exc}")
+
+    # A normalization-reconciled edge (case/punctuation variant of a real id)
+    # is NOT dangling and must not trip strict mode.
+    reconciled = {
+        "nodes": [{"id": "Session_ValidateToken", "file_type": "code"}, {"id": "b", "file_type": "code"}],
+        "edges": [{"source": "session-validatetoken", "target": "b", "relation": "calls"}],
+    }
+    if find_dangling_edges(reconciled):
+        failures.append("normalization-reconcilable edge should not be reported dangling")
+    Gr = build_from_json(reconciled, strict=True, directed=True, multigraph=True)
+    if Gr.number_of_edges() != 1:
+        failures.append("strict=True must keep normalization-reconciled edges")
+    _failures_assert(failures)
+
+
+def test_snapshot_publish_bundle_basic_and_concurrency(tmp_path):
+    """Core publish_bundle contract: generation identity, flat mirror, CAS, stale-managed cleanup.
+
+    This is the generic artifact-bundle publisher kg-snapshots work exposes
+    for both graph3d's own multi-file publications (graph.json +
+    GRAPH_REPORT.md + .graph3d_analysis.json) and external adapters (e.g. an
+    HP11D PowerShell inventory writer going through its own thin Python
+    publisher) that must not be able to silently clobber a concurrent write.
+    """
+    failures: list[str] = []
+    out = tmp_path / "graph3d-out"
+
+    r1 = publish_bundle(out, {"graph.json": '{"nodes": []}', ".graph3d_analysis.json": "{}"})
+    if not isinstance(r1, PublishResult) or r1.previous_generation_id is not None:
+        failures.append("first publish should have no previous_generation_id")
+    if (out / "graph.json").read_text(encoding="utf-8") != '{"nodes": []}':
+        failures.append("flat graph.json mirror should match published content")
+    gen_dir1 = out / ".graph3d" / "generations" / r1.generation_id
+    if not (gen_dir1 / "manifest.json").exists():
+        failures.append("generation directory should contain manifest.json")
+    current = read_current_generation(out)
+    if not current or current["bundle_hash"] != r1.bundle_hash:
+        failures.append("read_current_generation should reflect the just-published bundle_hash")
+
+    # A file never published through publish_bundle must survive every later cleanup.
+    (out / "user_notes.md").write_text("human-authored, not graph3d-managed", encoding="utf-8")
+
+    r2 = publish_bundle(
+        out, {"graph.json": '{"nodes": [1]}', "GRAPH_REPORT.md": "# report"},
+        expected_current_hash=r1.bundle_hash,
+    )
+    if ".graph3d_analysis.json" not in r2.stale_flat_files_removed:
+        failures.append("file dropped from the new bundle should be cleaned from the flat mirror")
+    if (out / ".graph3d_analysis.json").exists():
+        failures.append("stale managed file should no longer exist on disk")
+    if not (out / "user_notes.md").exists():
+        failures.append("non-graph3d-managed file must never be removed by stale cleanup")
+    if (gen_dir1 / "graph.json").read_text(encoding="utf-8") != '{"nodes": []}':
+        failures.append("prior generation directory must remain immutable")
+
+    before_listing = sorted(p.name for p in out.iterdir())
+    try:
+        publish_bundle(out, {"graph.json": '{"nodes": [1,2,3]}'}, expected_current_hash=r1.bundle_hash)
+        failures.append("stale expected_current_hash should raise SnapshotConcurrencyError")
+    except SnapshotConcurrencyError:
+        after_listing = sorted(p.name for p in out.iterdir())
+        if before_listing != after_listing:
+            failures.append("a failed concurrency check must not mutate output_dir at all")
+        if read_current_generation(out)["generation_id"] != r2.generation_id:
+            failures.append("current pointer must be unchanged after a failed concurrency check")
+
+    r3 = publish_bundle(out, {"graph.json": "{}"}, write_flat_files=False, expected_current_hash=r2.bundle_hash)
+    if r3.flat_files_written != ():
+        failures.append("write_flat_files=False must report no flat files written")
+    if (out / "graph.json").read_text(encoding="utf-8") != '{"nodes": [1]}':
+        failures.append("write_flat_files=False must not touch the existing flat mirror")
+
+    mani2 = read_generation_manifest(out, r2.generation_id)
+    if mani2 is None or mani2["previous_generation"] != r1.generation_id:
+        failures.append("manifest.json should chain previous_generation across publishes")
+
+    with pytest.raises(ValueError):
+        publish_bundle(out, {"../escape.json": "x"})
+    with pytest.raises(ValueError):
+        publish_bundle(out, {})
+    _failures_assert(failures)
+
+
+def _sha256_text(text: str) -> str:
+    return hashlib.sha256(text.encode("utf-8")).hexdigest()
+
+
+def test_snapshot_publish_bundle_expected_current_hash_empty_string_asserts_no_generation(tmp_path):
+    """expected_current_hash="" asserts "no generation published yet" - the first-writer race guard.
+
+    Two independent callers that both believe they are the first writer to a
+    fresh output_dir (e.g. this engine racing an external HP11D adapter
+    against a brand new output_dir) must not both succeed: only one can be
+    first, and the other must observe that a generation now exists instead of
+    silently clobbering current.json.
+    """
+    failures: list[str] = []
+    out = tmp_path / "graph3d-out"
+
+    r1 = publish_bundle(out, {"graph.json": "{}"}, expected_current_hash="")
+    if r1.previous_generation_id is not None:
+        failures.append("first writer with expected_current_hash='' should see no previous generation")
+
+    try:
+        publish_bundle(out, {"graph.json": "{}"}, expected_current_hash="")
+        failures.append("a second 'first writer' with expected_current_hash='' must raise once a generation exists")
+    except SnapshotConcurrencyError:
+        current = read_current_generation(out)
+        if current is None or current["generation_id"] != r1.generation_id:
+            failures.append("a failed expected_current_hash='' assertion must not change the current generation")
+
+    # None (the default) must still mean "no aggregate CAS check at all", unaffected by the new "" sentinel.
+    r2 = publish_bundle(out, {"graph.json": '{"nodes": [1]}'})
+    if r2.previous_generation_id != r1.generation_id:
+        failures.append("expected_current_hash=None must still publish unconditionally")
+    _failures_assert(failures)
+
+
+def test_snapshot_publish_bundle_expected_files_validated_before_any_write(tmp_path):
+    """expected_files is a generic per-path CAS guard, checked under the same lock before any write.
+
+    Covers hash-match, None-for-expected-absence, and mismatch-on-either
+    raising SnapshotConcurrencyError with zero filesystem mutation - mirrors
+    the existing expected_current_hash "no mutation on failure" contract.
+    """
+    failures: list[str] = []
+    out = tmp_path / "graph3d-out"
+
+    r1 = publish_bundle(out, {"graph.json": '{"nodes": []}'})
+
+    # Correct hash + correct expected-absence both succeed together.
+    r2 = publish_bundle(
+        out,
+        {"graph.json": '{"nodes": [1]}', "wiki.html": "<html></html>"},
+        expected_files={
+            "graph.json": _sha256_text('{"nodes": []}'),
+            "wiki.html": None,
+        },
+    )
+    if r2.previous_generation_id != r1.generation_id:
+        failures.append("matching expected_files assertions should allow the publish to proceed")
+
+    before_listing = sorted(p.name for p in out.iterdir())
+    try:
+        publish_bundle(
+            out,
+            {"graph.json": '{"nodes": [1, 2]}'},
+            expected_files={"graph.json": "0" * 64},
+        )
+        failures.append("a wrong expected_files hash must raise SnapshotConcurrencyError")
+    except SnapshotConcurrencyError:
+        after_listing = sorted(p.name for p in out.iterdir())
+        if before_listing != after_listing:
+            failures.append("a failed expected_files hash check must not mutate output_dir at all")
+        if read_current_generation(out)["generation_id"] != r2.generation_id:
+            failures.append("current pointer must be unchanged after a failed expected_files check")
+
+    try:
+        publish_bundle(
+            out,
+            {"graph.json": '{"nodes": [1, 2]}'},
+            expected_files={"wiki.html": "0" * 64},  # wiki.html exists; asserting a wrong hash for it
+        )
+        failures.append("a wrong expected_files hash for an existing file must raise even if unrelated to `files`")
+    except SnapshotConcurrencyError:
+        pass
+
+    try:
+        publish_bundle(
+            out,
+            {"graph.json": '{"nodes": [1, 2]}'},
+            expected_files={"does_not_exist.json": "0" * 64},
+        )
+        failures.append("expecting a present hash for an absent file must raise")
+    except SnapshotConcurrencyError:
+        pass
+    _failures_assert(failures)
+
+
+def test_snapshot_publish_bundle_owned_file_drift_protection_blocks_overwrite(tmp_path):
+    """A flat file publish_bundle previously owned, then edited outside publish_bundle, must not be silently overwritten.
+
+    This is the same-path user-edit scenario (not just an unrelated
+    never-published file, already covered by the basic/concurrency test):
+    editing a path the mechanism itself previously published must block the
+    next publish touching that same path, unless explicitly acknowledged via
+    expected_files.
+    """
+    failures: list[str] = []
+    out = tmp_path / "graph3d-out"
+
+    r1 = publish_bundle(out, {"graph.json": '{"nodes": []}'})
+
+    drifted_content = "human-edited-graph-content"
+    (out / "graph.json").write_text(drifted_content, encoding="utf-8")
+
+    try:
+        publish_bundle(out, {"graph.json": '{"nodes": [1]}'})
+        failures.append("overwriting a drifted owned file must raise SnapshotConcurrencyError")
+    except SnapshotConcurrencyError:
+        if (out / "graph.json").read_text(encoding="utf-8") != drifted_content:
+            failures.append("a blocked overwrite must leave the human edit completely untouched")
+        if read_current_generation(out)["generation_id"] != r1.generation_id:
+            failures.append("a blocked overwrite must not advance the current generation")
+
+    # Explicit acknowledgment of the exact drifted hash is the sanctioned override.
+    r2 = publish_bundle(
+        out,
+        {"graph.json": '{"nodes": [1]}'},
+        expected_files={"graph.json": _sha256_text(drifted_content)},
+    )
+    if (out / "graph.json").read_text(encoding="utf-8") != '{"nodes": [1]}':
+        failures.append("an acknowledged drift override should proceed with the new publish content")
+    if r2.previous_generation_id != r1.generation_id:
+        failures.append("the overriding publish should still chain from the prior generation")
+    _failures_assert(failures)
+
+
+def test_snapshot_publish_bundle_owned_file_drift_protection_blocks_stale_removal(tmp_path):
+    """A drifted owned file about to be stale-cleaned (dropped from `files`) must not be silently deleted."""
+    failures: list[str] = []
+    out = tmp_path / "graph3d-out"
+
+    r1 = publish_bundle(out, {"graph.json": '{"nodes": []}', "report.md": "# r1"})
+
+    drifted_report = "# human notes appended after publish"
+    (out / "report.md").write_text(drifted_report, encoding="utf-8")
+
+    try:
+        # report.md is dropped from `files` here, which would normally trigger stale cleanup.
+        publish_bundle(out, {"graph.json": '{"nodes": [1]}'})
+        failures.append("stale-removing a drifted owned file must raise SnapshotConcurrencyError")
+    except SnapshotConcurrencyError:
+        if not (out / "report.md").exists():
+            failures.append("a blocked stale-removal must not delete the human-edited file")
+        if (out / "report.md").read_text(encoding="utf-8") != drifted_report:
+            failures.append("a blocked stale-removal must leave the human edit content untouched")
+        if (out / "graph.json").read_text(encoding="utf-8") != '{"nodes": []}':
+            failures.append("a blocked publish must not partially write graph.json either")
+        if read_current_generation(out)["generation_id"] != r1.generation_id:
+            failures.append("a blocked stale-removal must not advance the current generation")
+
+    r2 = publish_bundle(
+        out,
+        {"graph.json": '{"nodes": [1]}'},
+        expected_files={"report.md": _sha256_text(drifted_report)},
+    )
+    if (out / "report.md").exists():
+        failures.append("an acknowledged drift override should allow the stale removal to proceed")
+    if "report.md" not in r2.stale_flat_files_removed:
+        failures.append("the acknowledged removal should be reported in stale_flat_files_removed")
+    _failures_assert(failures)
+
+
+def test_snapshot_publish_bundle_legacy_adoption_of_pre_existing_unowned_files(tmp_path):
+    """First-ever publish_bundle call for an output_dir that already has raw, non-publish_bundle files.
+
+    Mirrors the HP11D adapter scenario: graph3d-out/graph.json and a sidecar
+    already exist on disk (written by some older, non-publish_bundle-aware
+    writer), and the caller supersedes them with its first publish_bundle
+    call, supplying their real current hashes via expected_files as a
+    deliberate adoption contract - plus None for a brand new file that must
+    not already exist. Paths with no previous-generation manifest entry are
+    never subject to the automatic owned-file drift check (there is no
+    "previous manifest" at all on a directory's first publish_bundle call),
+    so this succeeds without any special-cased bypass; expected_files alone
+    is what gives the caller real protection against a wrong assumption.
+    """
+    failures: list[str] = []
+    out = tmp_path / "graph3d-out"
+    out.mkdir(parents=True)
+
+    legacy_graph = '{"nodes": [{"id": "legacy"}], "links": []}'
+    legacy_sidecar = '{"communities": 3}'
+    (out / "graph.json").write_text(legacy_graph, encoding="utf-8")
+    (out / "sidecar.json").write_text(legacy_sidecar, encoding="utf-8")
+
+    result = publish_bundle(
+        out,
+        {
+            "graph.json": '{"nodes": [{"id": "legacy"}, {"id": "new"}], "links": []}',
+            "sidecar.json": '{"communities": 4}',
+            "wiki.html": "<html>new</html>",
+        },
+        expected_files={
+            "graph.json": _sha256_text(legacy_graph),
+            "sidecar.json": _sha256_text(legacy_sidecar),
+            "wiki.html": None,
+        },
+    )
+    if result.previous_generation_id is not None:
+        failures.append("the first-ever publish_bundle call for a directory should see no previous generation")
+    if "new" not in (out / "graph.json").read_text(encoding="utf-8"):
+        failures.append("the adopted publish should have written the new graph.json content")
+    if not (out / "wiki.html").exists():
+        failures.append("the brand new file asserted absent via expected_files should now exist")
+
+    # A second, separate pre-existing directory: a wrong adoption hash must still raise,
+    # proving expected_files is independently enforced regardless of ownership history.
+    out2 = tmp_path / "graph3d-out-2"
+    out2.mkdir(parents=True)
+    (out2 / "graph.json").write_text(legacy_graph, encoding="utf-8")
+    try:
+        publish_bundle(
+            out2,
+            {"graph.json": '{"nodes": []}'},
+            expected_files={"graph.json": _sha256_text("not-the-real-legacy-content")},
+        )
+        failures.append("a wrong adoption hash for a never-owned pre-existing file must still raise")
+    except SnapshotConcurrencyError:
+        if (out2 / "graph.json").read_text(encoding="utf-8") != legacy_graph:
+            failures.append("a failed adoption must leave the pre-existing legacy file untouched")
     _failures_assert(failures)

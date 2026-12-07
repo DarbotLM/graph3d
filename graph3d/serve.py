@@ -581,6 +581,85 @@ def _find_node(G: nx.Graph, label: str) -> list[str]:
     return exact + prefix + substring
 
 
+def _run_graph3d_update(path: str) -> dict:
+    """Re-run AST-only extraction for ``path`` and report a real outcome.
+
+    Backs the ``graph3d_update`` MCP tool (and is reused by the SDK's CLI
+    dispatch path indirectly through the CLI's own ``update`` command). Never
+    calls an LLM or external service - mirrors the CLI ``graph3d update``
+    rebuild, but never blocks on another process's rebuild lock, so a
+    concurrent update is reported as skipped rather than hanging the MCP
+    server (see watch._rebuild_lock).
+    """
+    import contextlib
+
+    from graph3d.watch import _rebuild_code
+
+    watch_path = Path(path)
+    if not watch_path.exists():
+        return {
+            "schema_version": SCHEMA_VERSION,
+            "ok": False,
+            "message": f"path not found: {watch_path}",
+        }
+    # _rebuild_code prints its own progress/diagnostic lines straight to
+    # stdout. An MCP stdio server's stdout is reserved exclusively for
+    # JSON-RPC protocol messages, so those lines must be redirected (not
+    # left to corrupt the transport) rather than reaching the real stdout.
+    with contextlib.redirect_stdout(sys.stderr):
+        ok = _rebuild_code(watch_path, block_on_lock=False)
+    message = (
+        "Code graph updated."
+        if ok
+        else "Update skipped: a rebuild is already in progress, or the rebuild failed - see server logs."
+    )
+    return {"schema_version": SCHEMA_VERSION, "ok": ok, "message": message}
+
+
+def _run_graph3d_validate(graph_path: str) -> dict:
+    """Validate the on-disk graph export at ``graph_path`` against the real schema.
+
+    Re-reads the raw JSON file rather than reusing an already-loaded
+    ``nx.Graph``, because ``json_graph.node_link_graph`` silently drops the
+    top-level ``graph3d_schema``/``graph3d_metadata`` keys that
+    ``validate_graph_export`` needs in order to check anything beyond
+    "is this an nx.Graph" (the previous, always-true tautology this replaces).
+    """
+    from graph3d.validate import validate_graph_export
+
+    gp = Path(graph_path)
+    try:
+        raw_text = gp.read_text(encoding="utf-8")
+    except OSError as exc:
+        return {
+            "schema_version": SCHEMA_VERSION,
+            "ok": False,
+            "nodes": 0,
+            "edges": 0,
+            "errors": [f"could not read graph file {gp}: {exc}"],
+        }
+    try:
+        data = json.loads(raw_text)
+    except json.JSONDecodeError as exc:
+        return {
+            "schema_version": SCHEMA_VERSION,
+            "ok": False,
+            "nodes": 0,
+            "edges": 0,
+            "errors": [f"invalid JSON in {gp}: {exc}"],
+        }
+    errors = validate_graph_export(data)
+    nodes = data.get("nodes", []) if isinstance(data, dict) else []
+    links = (data.get("links") if "links" in data else data.get("edges", [])) if isinstance(data, dict) else []
+    return {
+        "schema_version": SCHEMA_VERSION,
+        "ok": not errors,
+        "nodes": len(nodes) if isinstance(nodes, list) else 0,
+        "edges": len(links) if isinstance(links, list) else 0,
+        "errors": errors,
+    }
+
+
 def _filter_blank_stdin() -> None:
     """Filter blank lines from stdin before MCP reads it.
 
@@ -998,20 +1077,10 @@ def serve(graph_path: str = "graph3d-out/graph.json") -> None:
 
     def _tool_graph3d_update(arguments: dict) -> str:
         path = str(arguments.get("path", "."))
-        return (
-            f"Use CLI update for mutable operations: graph3d update {path}. "
-            f"MCP update is read-only metadata in schema_version={SCHEMA_VERSION}."
-        )
+        return json.dumps(_run_graph3d_update(path))
 
     def _tool_graph3d_validate(_: dict) -> str:
-        return json.dumps(
-            {
-                "schema_version": SCHEMA_VERSION,
-                "ok": isinstance(G, nx.Graph),
-                "nodes": G.number_of_nodes(),
-                "edges": G.number_of_edges(),
-            }
-        )
+        return json.dumps(_run_graph3d_validate(graph_path))
 
     def _tool_graph3d_export(arguments: dict) -> str:
         export_format = str(arguments.get("format", "report")).lower()

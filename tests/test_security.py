@@ -643,7 +643,15 @@ def test_obsidian_filename_caps(tmp_path: Path) -> None:
         (
             "distinct_prefix",
             ["z" * 250 + "_ALPHA", "z" * 250 + "_BETA"],
-            lambda out: len([path for path in out.glob("*.md") if not path.name.startswith("_COMMUNITY_")]) == 2
+            # to_obsidian() always writes fixed AGENTS.md/index.md/log.md scaffold
+            # files alongside node/_COMMUNITY_ notes; exclude those known, constant
+            # names (not subject to the truncation-collision risk this case guards
+            # against) in addition to _COMMUNITY_ hub notes when counting distinct
+            # per-node article files.
+            lambda out: len([
+                path for path in out.glob("*.md")
+                if not path.name.startswith("_COMMUNITY_") and path.name not in {"AGENTS.md", "index.md", "log.md"}
+            ]) == 2
             and _max_name_bytes(out) <= 255,
         ),
     ]:

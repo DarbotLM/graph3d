@@ -152,6 +152,18 @@ class Graph3dClient:
         return PathResponse(schema_version=SCHEMA_VERSION, source=source, target=target, hops=0, path=[str(raw)])
 
     def update(self, path: str | Path = ".") -> UpdateResponse:
+        if self.mode == "local":
+            from graph3d.watch import _rebuild_code
+            watch_path = Path(path)
+            if not watch_path.exists():
+                return UpdateResponse(
+                    schema_version=SCHEMA_VERSION,
+                    ok=False,
+                    message=f"path not found: {watch_path}",
+                )
+            ok = _rebuild_code(watch_path, block_on_lock=True)
+            message = "Code graph updated." if ok else "Nothing to update or rebuild failed."
+            return UpdateResponse(schema_version=SCHEMA_VERSION, ok=ok, message=message)
         raw = self._dispatch("update", {"path": str(path)}, idempotent=False)
         if isinstance(raw, dict):
             return UpdateResponse(
@@ -190,6 +202,7 @@ class Graph3dClient:
 
     def _dispatch_cli(self, operation: str, payload: dict[str, Any]) -> Any:
         command = [self.cli_executable]
+        needs_graph_flag = True
         if operation == "query":
             command += ["query", payload["question"]]
             if payload.get("mode") == "dfs":
@@ -199,15 +212,20 @@ class Graph3dClient:
         elif operation == "path":
             command += ["path", payload["source"], payload["target"]]
         elif operation == "update":
+            # `update` operates on a source directory, not a --graph file, and
+            # its CLI parser rejects unrecognized flags outright - don't send
+            # one it has no use for.
             command += ["update", payload.get("path", ".")]
+            needs_graph_flag = False
         elif operation == "affected":
             command += ["affected", payload["query"], "--depth", str(payload.get("depth", 2))]
             for relation in payload.get("relations", []):
                 command += ["--relation", relation]
         else:
             raise ValueError(f"Unknown operation: {operation}")
-        if operation != "update":
+        if needs_graph_flag:
             command += ["--graph", str(self.graph)]
+        command += ["--format", "json"]
         result = subprocess.run(
             command, check=True, capture_output=True, text=True, timeout=self.timeout
         )

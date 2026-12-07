@@ -537,6 +537,10 @@ _SKIP_DIRS = {
     "venv", ".venv", "env", ".env",
     "node_modules", "__pycache__", ".git",
     "dist", "build", "target", "out",
+    "obj",  # .NET intermediate build output (MSBuild obj/Debug|Release/<tfm>/...);
+            # "bin" is intentionally NOT included here - several supported
+            # ecosystems (e.g. Node.js "bin/cli.js") use bin/ for hand-authored
+            # source, so it is not safely noise-only the way obj/ is.
     "site-packages", "lib64",
     ".pytest_cache", ".mypy_cache", ".ruff_cache",
     ".tox", ".eggs", "*.egg-info",

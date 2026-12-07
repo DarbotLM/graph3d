@@ -136,12 +136,62 @@ def _unique_multiedge_key(G: nx.Graph, src: str, tgt: str, requested_key: object
     return candidate
 
 
+def find_dangling_edges(extraction: dict, *, root: str | Path | None = None) -> list[dict]:
+    """Return edges whose source/target cannot be resolved to any node id.
+
+    Applies the same id-resolution build_from_json uses before dropping an
+    edge: direct id match first, then _normalize_id-based reconciliation
+    (case/punctuation-insensitive). A clean (empty) result here guarantees
+    build_from_json(extraction, ...) will keep every edge currently present
+    in extraction["edges"] (or legacy extraction["links"]).
+
+    Does not mutate the input and does not build a graph - safe to call
+    before build_from_json to pre-validate a "complete" graph's referential
+    integrity (e.g. from a caller that wants strict id/endpoint checking
+    without relying on build_from_json(strict=True) raising).
+
+    root is accepted for signature symmetry with build_from_json but is not
+    required for id-resolution (it only affects source_file normalization).
+    """
+    nodes = extraction.get("nodes", [])
+    node_set: set[str] = {
+        node["id"] for node in nodes if isinstance(node, dict) and "id" in node
+    }
+    norm_to_id: dict[str, str] = {_normalize_id(nid): nid for nid in node_set}
+    edges = extraction.get("edges", extraction.get("links", []))
+    dangling: list[dict] = []
+    for edge in edges:
+        if not isinstance(edge, dict):
+            dangling.append({"source": None, "target": None, "relation": None, "reason": "edge is not an object"})
+            continue
+        orig_src = edge.get("source", edge.get("from"))
+        orig_tgt = edge.get("target", edge.get("to"))
+        if orig_src is None or orig_tgt is None:
+            dangling.append({
+                "source": orig_src, "target": orig_tgt, "relation": edge.get("relation"),
+                "reason": "missing source/target",
+            })
+            continue
+        src, tgt = orig_src, orig_tgt
+        if src not in node_set:
+            src = norm_to_id.get(_normalize_id(src), src)
+        if tgt not in node_set:
+            tgt = norm_to_id.get(_normalize_id(tgt), tgt)
+        if src not in node_set or tgt not in node_set:
+            dangling.append({
+                "source": orig_src, "target": orig_tgt, "relation": edge.get("relation"),
+                "reason": "source" if src not in node_set else "target",
+            })
+    return dangling
+
+
 def build_from_json(
     extraction: dict,
     *,
     directed: bool = False,
     multigraph: bool = False,
     root: str | Path | None = None,
+    strict: bool = False,
 ) -> nx.Graph:
     """Build a NetworkX graph from an extraction dict.
 
@@ -151,11 +201,30 @@ def build_from_json(
         with stable NetworkX edge keys. The default simple graph behavior is unchanged.
     root: if given, absolute source_file paths from semantic subagents are made
         relative to root so all nodes share a consistent path key (#932).
+    strict=False (default): unchanged behavior - edges whose endpoints cannot
+        be resolved to a known node id (even after _normalize_id reconciliation)
+        are silently skipped, exactly as before this parameter existed.
+    strict=True: before building any edges, run the same id-resolution check
+        find_dangling_edges() performs and raise ValueError listing up to 10
+        unresolved edges if any are found, instead of silently dropping them.
+        Use this when the input is expected to be a complete graph (e.g. a
+        legacy full-graph migration) and silent edge loss would be a bug
+        rather than an expected stdlib/external-import no-op.
     """
     _root = str(Path(root).resolve()) if root else None
     # NetworkX <= 3.1 serialised edges as "links"; remap to "edges" for compatibility.
     if "edges" not in extraction and "links" in extraction:
         extraction = dict(extraction, edges=extraction["links"])
+    # Legacy top-level entity/relationship schema (distinct from the node/edge
+    # dict-key names used internally): some upstream producers emit
+    # {"entities": [...], "relationships": [...]} instead of {"nodes": [...],
+    # "edges": [...]}. Remap losslessly before any other processing so this
+    # path is equivalent to receiving nodes/edges directly. "links" above
+    # takes precedence if an input somehow carries more than one of these.
+    if "nodes" not in extraction and "entities" in extraction:
+        extraction = dict(extraction, nodes=extraction["entities"])
+    if "edges" not in extraction and "relationships" in extraction:
+        extraction = dict(extraction, edges=extraction["relationships"])
 
     # Canonicalize legacy node/edge schema before validation.
     for node in extraction.get("nodes", []):
@@ -206,6 +275,15 @@ def build_from_json(
     # slightly different casing or punctuation than the AST extractor.
     # e.g. "Session_ValidateToken" maps to "session_validatetoken".
     norm_to_id: dict[str, str] = {_normalize_id(nid): nid for nid in node_set}
+    if strict:
+        _dangling = find_dangling_edges(extraction, root=root)
+        if _dangling:
+            _sample = _dangling[:10]
+            raise ValueError(
+                f"build_from_json(strict=True): {len(_dangling)} edge(s) reference "
+                f"unknown node ids after id-normalization (showing up to 10 of "
+                f"{len(_dangling)}): {_sample}"
+            )
     # Iterate edges in a deterministic order. The graph is undirected and stores
     # direction in _src/_tgt; when two edges collapse onto the same node pair the
     # last write wins, so an unstable iteration order flips _src/_tgt run-to-run
