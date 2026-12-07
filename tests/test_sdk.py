@@ -54,7 +54,9 @@ def test_sdk_cli_mode_uses_real_cli(tmp_path):
     assert "Beta" in client.explain("Alpha").answer
     assert "Alpha" in client.affected("Beta", relations=("calls",)).answer
     assert "Alpha" not in client.affected("Beta", relations=("imports",)).answer
-    assert "Shortest path (1 hops)" in client.path("Alpha", "Beta").path[0]
+    path = client.path("Alpha", "Beta")
+    assert path.hops == 1
+    assert path.path == ["Alpha", "Beta"]
 
 
 def test_sdk_cli_update_uses_target_directory(tmp_path):
