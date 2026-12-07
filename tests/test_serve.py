@@ -756,6 +756,11 @@ def test_mcp_prompts_real_stdio_roundtrip(tmp_path: Path) -> None:
     communities = _communities_from_graph(graph)
     out_dir = tmp_path / "graph3d-out"
     out_dir.mkdir()
+    (tmp_path / "fixture.py").write_text(
+        "\n".join(f"def {name}():\n    return None\n"
+                  for name in ("extract", "cluster", "build", "report", "isolated")),
+        encoding="utf-8",
+    )
     assert to_json(graph, communities, str(out_dir / "graph.json"), built_at_commit="test")
 
     async def _run() -> dict:
@@ -793,12 +798,16 @@ def test_mcp_prompts_real_stdio_roundtrip(tmp_path: Path) -> None:
                 except McpError as exc:
                     missing_arg_error = exc
 
+                update = await session.call_tool("graph3d_update", {"path": str(tmp_path)})
+                after_update = await session.get_prompt("implementation_map", {"concept": "extract"})
                 return {
                     "prompt_names": {p.name for p in prompts_result.prompts},
                     "prompt_arg_counts": {p.name: len(p.arguments or []) for p in prompts_result.prompts},
                     "results": get_results,
                     "unknown_error": unknown_error,
                     "missing_arg_error": missing_arg_error,
+                    "update": json.loads(update.content[0].text),
+                    "after_update": after_update,
                 }
 
     # Bounded cleanup: stdio_client's own context manager already closes the
@@ -807,6 +816,10 @@ def test_mcp_prompts_real_stdio_roundtrip(tmp_path: Path) -> None:
     result = asyncio.run(asyncio.wait_for(_run(), timeout=30))
 
     failures = []
+    if result["update"].get("ok") is not True:
+        failures.append(f"real MCP update failed: {result['update']}")
+    if "extract" not in result["after_update"].messages[0].content.text.lower():
+        failures.append("MCP transport or reloaded graph was unusable after update")
     if not {p.name for p in REQUIRED_PROMPTS}.issubset(result["prompt_names"]):
         failures.append(f"list_prompts missing catalog entries: {result['prompt_names']}")
     if result["prompt_arg_counts"].get("implementation_map", 0) < 1:

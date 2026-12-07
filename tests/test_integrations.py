@@ -1392,3 +1392,78 @@ def test_snapshot_publish_bundle_legacy_adoption_of_pre_existing_unowned_files(t
         if (out2 / "graph.json").read_text(encoding="utf-8") != legacy_graph:
             failures.append("a failed adoption must leave the pre-existing legacy file untouched")
     _failures_assert(failures)
+
+
+@pytest.mark.parametrize("operation", ["watch", "cluster-only", "extract", "extract-no-cluster"])
+def test_core_publishers_do_not_write_before_publication(tmp_path, monkeypatch, operation):
+    import graph3d.__main__ as mainmod
+    import graph3d.snapshot as snapshots
+    from graph3d.watch import _rebuild_code
+
+    root = tmp_path / "workspace"
+    root.mkdir()
+    source = root / "app.py"
+    source.write_text("def alpha():\n    return 1\n", encoding="utf-8")
+    unrelated = tmp_path / "unrelated"
+    unrelated.mkdir()
+    monkeypatch.chdir(unrelated)
+    assert _rebuild_code(root)
+    assert not (unrelated / "graph3d-out").exists()
+    out = root / "graph3d-out"
+    before = {name: (out / name).read_bytes() for name in (
+        "graph.json", "GRAPH_REPORT.md", ".graph3d_analysis.json", "graph.html",
+    )}
+    pointer = read_current_generation(out)
+    source.write_text("def alpha():\n    return beta()\n\ndef beta():\n    return 2\n", encoding="utf-8")
+
+    def reject(*args, **kwargs):
+        raise SnapshotConcurrencyError("fixture publication conflict")
+
+    monkeypatch.setattr(snapshots, "publish_bundle", reject)
+    monkeypatch.setattr(mainmod, "_check_skill_version", lambda _: None)
+    if operation == "watch":
+        assert not _rebuild_code(root)
+    else:
+        args = ["graph3d", operation, str(root), "--no-viz"]
+        if operation.startswith("extract"):
+            monkeypatch.setenv("ANTHROPIC_API_KEY", "contract-fixture")
+            monkeypatch.setattr("graph3d.llm.extract_corpus_parallel", lambda *a, **k: {
+                "nodes": [], "edges": [], "hyperedges": [], "input_tokens": 0, "output_tokens": 0,
+            })
+            args = ["graph3d", "extract", str(root), "--backend", "claude"]
+            if operation == "extract-no-cluster":
+                args.append("--no-cluster")
+        monkeypatch.setattr(sys, "argv", args)
+        with pytest.raises(SnapshotConcurrencyError, match="fixture publication conflict"):
+            mainmod.main()
+    assert {name: (out / name).read_bytes() for name in before} == before
+    assert read_current_generation(out) == pointer
+    assert not (unrelated / "graph3d-out").exists()
+
+
+def test_watch_uses_precomputation_baseline_for_concurrent_raw_writers(tmp_path, monkeypatch):
+    import graph3d.cluster as cluster_mod
+    from graph3d.watch import _rebuild_code
+
+    source = tmp_path / "app.py"
+    source.write_text("def alpha():\n    return 1\n", encoding="utf-8")
+    assert _rebuild_code(tmp_path)
+    out = tmp_path / "graph3d-out"
+    graph_path = out / "graph.json"
+    accepted = read_current_generation(out)
+    report = (out / "GRAPH_REPORT.md").read_bytes()
+    external = json.loads(graph_path.read_bytes())
+    external["concurrent_writer"] = "preserve this edit"
+    external_bytes = json.dumps(external).encode()
+    real_cluster = cluster_mod.cluster
+
+    def racing_cluster(graph, *args, **kwargs):
+        graph_path.write_bytes(external_bytes)
+        return real_cluster(graph, *args, **kwargs)
+
+    source.write_text("def alpha():\n    return beta()\n\ndef beta():\n    return 2\n", encoding="utf-8")
+    monkeypatch.setattr(cluster_mod, "cluster", racing_cluster)
+    assert not _rebuild_code(tmp_path)
+    assert graph_path.read_bytes() == external_bytes
+    assert (out / "GRAPH_REPORT.md").read_bytes() == report
+    assert read_current_generation(out) == accepted

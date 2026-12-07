@@ -2511,6 +2511,11 @@ def main() -> None:
         from graph3d.analyze import god_nodes, surprising_connections, suggest_questions
         from graph3d.report import generate
         from graph3d.export import to_json, to_html
+        from graph3d.snapshot import capture_publication_baseline, publish_bundle
+        out = watch_path / "graph3d-out"
+        baseline = capture_publication_baseline(out, (
+            "graph.json", "GRAPH_REPORT.md", ".graph3d_analysis.json", "graph.html",
+        ))
         print("Loading existing graph...")
         _enforce_graph_size_cap_or_exit(graph_json)
         _raw = json.loads(graph_json.read_text(encoding="utf-8"))
@@ -2552,11 +2557,8 @@ def main() -> None:
                           {"warning": "cluster-only mode — file stats not available"},
                           tokens, str(watch_path), suggested_questions=questions,
                           min_community_size=min_community_size, built_at_commit=_commit)
-        (out / "GRAPH_REPORT.md").write_text(report, encoding="utf-8")
         from graph3d.export import backup_if_protected as _backup
         _backup(out)
-        to_json(G, communities, str(out / "graph.json"))
-        labels_path.write_text(json.dumps({str(k): v for k, v in labels.items()}, ensure_ascii=False), encoding="utf-8")
         # Keep .graph3d_analysis.json in sync with the communities just
         # recomputed above - this is the authoritative no-LLM way to
         # regenerate community data referenced by the "cluster-only ." hint
@@ -2571,59 +2573,27 @@ def main() -> None:
             "surprises": surprises,
             "questions": questions,
         }
-        (out / ".graph3d_analysis.json").write_text(
-            json.dumps(_analysis, indent=2, ensure_ascii=False), encoding="utf-8"
-        )
-
-        # Authoritative publish of the three flat files just written/confirmed
-        # above. write_flat_files=True (not the previous best-effort, identity-
-        # only write_flat_files=False) makes this call itself re-validate and
-        # re-write graph.json/GRAPH_REPORT.md/.graph3d_analysis.json under the
-        # bundle lock, so the generation manifest coherently covers all three
-        # and owned-file drift protection is actually active for them. Like
-        # watch.py's _rebuild_code, cluster-only is the authoritative,
-        # continuously-rerunnable owner of these three derived files (not a
-        # precious hand-edited surface - that is .graph3d_labels.json, kept
-        # outside this bundle), so expected_files self-acknowledges whatever
-        # is currently on disk (just written by this same run moments ago),
-        # which lets this call's own republish always proceed while still
-        # raising if some genuinely concurrent writer changed one of these
-        # paths between that write and this validation. A failure here is no
-        # longer swallowed - cluster-only must not report success while
-        # leaving graph.json/report/analysis incoherent with each other.
-        from graph3d.snapshot import publish_bundle as _publish_bundle, _file_sha256_or_none as _hash_or_none
-        _publish_bundle(
-            out,
-            {
-                "graph.json": (out / "graph.json").read_text(encoding="utf-8"),
-                "GRAPH_REPORT.md": (out / "GRAPH_REPORT.md").read_text(encoding="utf-8"),
-                ".graph3d_analysis.json": (out / ".graph3d_analysis.json").read_text(encoding="utf-8"),
-            },
-            expected_files={
-                "graph.json": _hash_or_none(out / "graph.json"),
-                "GRAPH_REPORT.md": _hash_or_none(out / "GRAPH_REPORT.md"),
-                ".graph3d_analysis.json": _hash_or_none(out / ".graph3d_analysis.json"),
-            },
-        )
-
-        # Mirror watch.py pattern: gate to_html so core outputs (graph.json +
-        # GRAPH_REPORT.md) always land. Honor --no-viz explicitly; otherwise
-        # fall back to ValueError handling so an oversized graph doesn't crash
-        # the CLI mid-write and leave a stale graph.html on disk.
-        html_target = out / "graph.html"
-        if no_viz:
-            if html_target.exists():
-                html_target.unlink()
-            print(f"Done - {len(communities)} communities. GRAPH_REPORT.md and graph.json updated (--no-viz; graph.html removed).")
-        else:
-            try:
-                to_html(G, communities, str(html_target), community_labels=labels or None)
-                print(f"Done - {len(communities)} communities. GRAPH_REPORT.md, graph.json and graph.html updated.")
-            except ValueError as viz_err:
-                if html_target.exists():
-                    html_target.unlink()
-                print(f"Skipped graph.html: {viz_err}")
-                print(f"Done - {len(communities)} communities. GRAPH_REPORT.md and graph.json updated.")
+        import tempfile
+        products: dict[str, str | bytes] = {
+            "GRAPH_REPORT.md": report,
+            ".graph3d_analysis.json": json.dumps(_analysis, indent=2, ensure_ascii=False),
+        }
+        with tempfile.TemporaryDirectory(prefix="graph3d-stage-") as stage:
+            graph_target = Path(stage) / "graph.json"
+            if not to_json(G, communities, str(graph_target), force=True, built_at_commit=_commit):
+                raise RuntimeError("Could not serialize the re-clustered graph")
+            products["graph.json"] = graph_target.read_bytes()
+            if not no_viz:
+                try:
+                    html_target = Path(stage) / "graph.html"
+                    to_html(G, communities, str(html_target), community_labels=labels or None)
+                    products["graph.html"] = html_target.read_bytes()
+                except ValueError as viz_err:
+                    print(f"Skipped graph.html: {viz_err}")
+        publish_bundle(out, products, expected_current_hash=baseline.current_hash,
+                       expected_files=baseline.expected_files)
+        labels_path.write_text(json.dumps({str(k): v for k, v in labels.items()}, ensure_ascii=False), encoding="utf-8")
+        print(f"Done - {len(communities)} communities. Published {', '.join(sorted(products))}.")
 
     elif cmd == "update":
         from graph3d.mcp_contracts import SCHEMA_VERSION as _SCHEMA_VERSION
@@ -3504,6 +3474,10 @@ def main() -> None:
         out_root = (out_dir.resolve() if out_dir else target)
         graph3d_out = out_root / "graph3d-out"
         graph3d_out.mkdir(parents=True, exist_ok=True)
+        from graph3d.snapshot import capture_publication_baseline, publish_bundle
+        baseline = capture_publication_baseline(graph3d_out, (
+            "graph.json", "GRAPH_REPORT.md", ".graph3d_analysis.json", "graph.html",
+        ))
 
         from graph3d.detect import (
             detect as _detect,
@@ -3708,8 +3682,10 @@ def main() -> None:
             # No NetworkX, no community detection, no analysis sidecar.
             from graph3d.export import backup_if_protected as _backup
             _backup(graph3d_out)
-            graph_json_path.write_text(
-                json.dumps(merged, indent=2), encoding="utf-8"
+            publish_bundle(
+                graph3d_out, {"graph.json": json.dumps(merged, indent=2)},
+                expected_current_hash=baseline.current_hash,
+                expected_files=baseline.expected_files,
             )
             cost = _estimate_cost(
                 backend, merged["input_tokens"], merged["output_tokens"]
@@ -3787,7 +3763,31 @@ def main() -> None:
 
         from graph3d.export import backup_if_protected as _backup
         _backup(graph3d_out)
-        _to_json(G, communities, str(graph_json_path), force=True)
+        import tempfile
+        with tempfile.TemporaryDirectory(prefix="graph3d-stage-") as stage:
+            graph_target = Path(stage) / "graph.json"
+            if not _to_json(G, communities, str(graph_target), force=True):
+                raise RuntimeError("Could not serialize the extracted graph")
+            candidate_graph_text = graph_target.read_text(encoding="utf-8")
+        analysis = {
+            "communities": {str(k): v for k, v in communities.items()},
+            "cohesion": {str(k): v for k, v in cohesion.items()},
+            "gods": gods,
+            "surprises": surprises,
+            "tokens": {
+                "input": merged["input_tokens"],
+                "output": merged["output_tokens"],
+            },
+        }
+        publish_bundle(
+            graph3d_out,
+            {
+                "graph.json": candidate_graph_text,
+                ".graph3d_analysis.json": json.dumps(analysis, indent=2),
+            },
+            expected_current_hash=baseline.current_hash,
+            expected_files=baseline.expected_files,
+        )
         if merged.get("output_tokens", 0) > 0:
             (graph3d_out / ".graph3d_semantic_marker").write_text(
                 json.dumps({"output_tokens": merged["output_tokens"]}), encoding="utf-8"
@@ -3804,41 +3804,6 @@ def main() -> None:
                           f"(+{result['nodes_added']} nodes, -{result['nodes_removed']} pruned).")
             except Exception as exc:
                 print(f"[graph3d global] warning: failed to merge into global graph: {exc}", file=sys.stderr)
-        analysis = {
-            "communities": {str(k): v for k, v in communities.items()},
-            "cohesion": {str(k): v for k, v in cohesion.items()},
-            "gods": gods,
-            "surprises": surprises,
-            "tokens": {
-                "input": merged["input_tokens"],
-                "output": merged["output_tokens"],
-            },
-        }
-        analysis_path.write_text(json.dumps(analysis, indent=2), encoding="utf-8")
-
-        # Authoritative publish of graph.json + .graph3d_analysis.json (extract's
-        # main path writes no GRAPH_REPORT.md). write_flat_files=True makes this
-        # the actual re-validating writer (under the bundle lock) rather than a
-        # best-effort, swallowed identity recording - matching watch.py's
-        # _rebuild_code and cluster-only. expected_files self-acknowledges the
-        # current on-disk state (just written by this same run moments ago),
-        # the documented contract for a caller that is itself the authoritative,
-        # continuously-rerunnable owner of these derived files, so this call's
-        # own republish always proceeds while a genuinely concurrent external
-        # writer touching either path between that write and this validation
-        # still raises. A failure here is no longer swallowed.
-        from graph3d.snapshot import publish_bundle as _publish_bundle2, _file_sha256_or_none as _hash_or_none2
-        _publish_bundle2(
-            graph3d_out,
-            {
-                "graph.json": graph_json_path.read_text(encoding="utf-8"),
-                ".graph3d_analysis.json": analysis_path.read_text(encoding="utf-8"),
-            },
-            expected_files={
-                "graph.json": _hash_or_none2(graph_json_path),
-                ".graph3d_analysis.json": _hash_or_none2(analysis_path),
-            },
-        )
 
         try:
             _save_manifest(_manifest_files, manifest_path=str(manifest_path), kind="both")

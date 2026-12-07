@@ -362,10 +362,17 @@ def test_watch_rebuild(tmp_path, monkeypatch, capsys):
     stale_out = stale_root / "graph3d-out"; analysis_path = stale_out / ".graph3d_analysis.json"; assert analysis_path.exists()
     first_node_ids = {str(n["id"]) for n in json.loads((stale_out / "graph.json").read_text(encoding="utf-8"))["nodes"]}
     first_analysis = json.loads(analysis_path.read_text(encoding="utf-8"))
+    accepted_analysis_bytes = analysis_path.read_bytes()
     assert all(k in first_analysis for k in ("communities", "cohesion", "gods", "surprises", "questions"))
     assert {str(n) for members in first_analysis["communities"].values() for n in members} == first_node_ids
     analysis_path.write_text(json.dumps({"communities": {"0": [sorted(first_node_ids)[0]]}, "cohesion": {"0": 0.1}, "gods": [], "surprises": [], "questions": []}), encoding="utf-8")
     (stale_root / "m2.py").write_text("from m1 import one\n\ndef three():\n    return one()\n", encoding="utf-8")
+    edited_analysis = analysis_path.read_bytes()
+    accepted_graph = (stale_out / "graph.json").read_bytes()
+    assert not _rebuild_code(stale_root, acquire_lock=False)
+    assert analysis_path.read_bytes() == edited_analysis
+    assert (stale_out / "graph.json").read_bytes() == accepted_graph
+    analysis_path.write_bytes(accepted_analysis_bytes)
     assert _rebuild_code(stale_root, acquire_lock=False)
     second_node_ids = {str(n["id"]) for n in json.loads((stale_out / "graph.json").read_text(encoding="utf-8"))["nodes"]}
     second_covered = {str(n) for members in json.loads(analysis_path.read_text(encoding="utf-8"))["communities"].values() for n in members}

@@ -4,6 +4,8 @@ Full release notes with details on each version: [GitHub Releases](https://githu
 
 ## Unreleased
 
+- Fix(mcp): Git metadata subprocesses use a disconnected stdin so an update cannot consume or wait on the MCP protocol stream. The real-stdio regression now performs an update and a subsequent prompt request.
+- Fix(snapshot): capture writer baselines before computation and stage cluster/extract outputs before publication. Update includes graph HTML in its cohort, rejects modified managed sidecars, restores missing derived analysis, and writes its manifest only under the selected workspace.
 - Fix(packaging): include the runtime terminology and graph-object-model schemas in the npm archive, matching the Python wheel instead of relying on assets present only in a checkout.
 - Feat(snapshot): graph/report/analysis and managed wiki publication use immutable generations, an atomic current-generation pointer, a cross-process writer lock, generation/raw-file compare-and-swap checks, and protection for user-modified outputs. Flat compatibility files remain individually atomic rather than a filesystem-wide transaction.
 - Fix(contracts): CLI JSON output and SDK dispatch honor query depth/format, MCP update/validation use real operations without stdout protocol pollution, complete-graph validation rejects unresolved endpoints, and exporters preserve user notes/configuration and safely embed graph data.

@@ -67,7 +67,7 @@ from graph3d.report import generate
 
 root = Path(".").resolve()
 detection = detect(root)
-files = collect_files(root / "graph3d", root=root)
+files = collect_files(root / "graph3d")
 extraction = extract(files, cache_root=root)
 graph = build_from_json(extraction)
 communities = cluster(graph)
@@ -75,7 +75,7 @@ gods = god_nodes(graph)
 surprises = surprising_connections(graph, communities)
 report = generate(
     graph, communities, {}, {}, gods, surprises, detection,
-    {"input_tokens": 0, "output_tokens": 0}, root=str(root),
+    {"input": 0, "output": 0}, root=str(root),
 )
 ```
 
@@ -139,6 +139,9 @@ publisher. An empty string asserts that no generation exists; `None` disables
 that particular check. `expected_files` maps flat input names to observed SHA256
 hashes (`None` asserts absence) and is checked under the same writer lock.
 This protects against older producers that do not yet publish a generation.
+Core writers use `capture_publication_baseline()` before reading their inputs
+and stage derived files before publishing. Capturing hashes only after computation
+or after overwriting flat files does not provide that protection.
 Previously managed files edited by a user are protected from replacement or
 removal unless the caller deliberately supplies the matching expected hash.
 Publication errors are not successful refreshes.

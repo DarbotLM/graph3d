@@ -182,7 +182,8 @@ def _git_head() -> str | None:
     """Return current git HEAD commit hash, or None outside a repo."""
     import subprocess as _sp
     try:
-        r = _sp.run(["git", "rev-parse", "HEAD"], capture_output=True, text=True, timeout=3)
+        r = _sp.run(["git", "rev-parse", "HEAD"], stdin=_sp.DEVNULL,
+                    capture_output=True, text=True, timeout=3)
         return r.stdout.strip() if r.returncode == 0 else None
     except Exception:
         return None
@@ -465,6 +466,13 @@ def _rebuild_code(
         from graph3d.report import generate
         from graph3d.export import to_json, to_html
         from graph3d.security import check_graph_file_size_cap
+        from graph3d.snapshot import capture_publication_baseline, publish_bundle
+
+        baseline = capture_publication_baseline(out, (
+            "graph.json", "GRAPH_REPORT.md", ".graph3d_analysis.json", "graph.html",
+        ))
+        if not (out / ".graph3d_analysis.json").exists():
+            baseline.expected_files[".graph3d_analysis.json"] = None
 
         detected = detect(watch_path, follow_symlinks=follow_symlinks)
         code_files = [Path(f) for f in detected['files']['code']]
@@ -597,11 +605,15 @@ def _rebuild_code(
                     had_explicit_deletions=bool(deleted_paths),
                 ):
                     return False
-                existing_graph.write_text(candidate_graph_text, encoding="utf-8")
+                publish_bundle(
+                    out, {"graph.json": candidate_graph_text},
+                    expected_current_hash=baseline.current_hash,
+                    expected_files=baseline.expected_files,
+                )
 
             try:
                 from graph3d.detect import save_manifest
-                save_manifest(detected["files"], kind="ast")
+                save_manifest(detected["files"], manifest_path=str(out / "manifest.json"), kind="ast")
             except Exception:
                 pass
 
@@ -643,7 +655,7 @@ def _rebuild_code(
             if same_topology and (out / ".graph3d_analysis.json").exists():
                 try:
                     from graph3d.detect import save_manifest
-                    save_manifest(detected["files"], kind="ast")
+                    save_manifest(detected["files"], manifest_path=str(out / "manifest.json"), kind="ast")
                 except Exception:
                     pass
                 flag = out / "needs_update"
@@ -675,13 +687,13 @@ def _rebuild_code(
                           built_at_commit=commit)
         report_path = out / "GRAPH_REPORT.md"
         labels_json = json.dumps({str(k): v for k, v in sorted(labels.items())}, ensure_ascii=False, indent=2) + "\n"
-        graph_tmp = out / ".graph.tmp.json"
-        json_written = to_json(G, communities, str(graph_tmp), force=True, built_at_commit=commit)
-        if not json_written:
-            return False
-        candidate_graph_text = graph_tmp.read_text(encoding="utf-8")
+        import tempfile
+        with tempfile.TemporaryDirectory(prefix="graph3d-stage-") as stage:
+            graph_tmp = Path(stage) / "graph.json"
+            if not to_json(G, communities, str(graph_tmp), force=True, built_at_commit=commit):
+                return False
+            candidate_graph_text = graph_tmp.read_text(encoding="utf-8")
         candidate_graph_data = json.loads(candidate_graph_text)
-        graph_tmp.unlink(missing_ok=True)
         same_graph = False
         same_report = False
         if existing_graph.exists():
@@ -729,71 +741,34 @@ def _rebuild_code(
         }
         analysis_text = json.dumps(analysis, indent=2, ensure_ascii=False)
 
-        # publish_bundle is now the single authoritative write for graph.json +
-        # GRAPH_REPORT.md + .graph3d_analysis.json: it is the only code path that
-        # touches these three files (no more direct write_text/replace calls
-        # followed by a separate best-effort identity-recording call). It also
-        # records one bundle_hash/generation_id/current.json pointer tying the
-        # three together - the "shared snapshot/run hash" a third-party reader
-        # (or an external adapter publishing its own bundle into a different
-        # output_dir) can rely on instead of independently re-deriving
-        # coverage/freshness per file. A failure here - including
-        # SnapshotConcurrencyError if something other than this mechanism
-        # modified one of these files since the last publish - propagates to
-        # this function's own outer except/return False instead of being
-        # swallowed, so callers never see a "successful" rebuild that actually
-        # left graph.json/report/analysis incoherent with each other.
-        #
-        # _rebuild_code is the one continuously-rerunning, authoritative owner
-        # of these specific three derived/computed files - unlike wiki.html or
-        # an adopted legacy tool's graph.json, nothing here is a precious,
-        # hand-edited artifact a human is expected to preserve between
-        # automated runs (that role belongs to .graph3d_labels.json, which
-        # stays outside this bundle). So this call supplies expected_files
-        # with each file's CURRENT on-disk hash (None if absent), the
-        # documented deliberate-caller-contract mechanism for adopting/
-        # superseding whatever is presently there. This keeps owned-file
-        # drift protection fully active against a genuine concurrent external
-        # race (anything that changes these files between this read and the
-        # lock-protected validation below still raises), while letting
-        # _rebuild_code's own repeated republish of its own derived output
-        # always proceed - which is exactly what's needed to fix the
-        # pre-existing stale-.graph3d_analysis.json regression this function
-        # already guards against (see test_watch_rebuild).
-        from graph3d.snapshot import publish_bundle, _file_sha256_or_none
+        products: dict[str, str | bytes] = {
+            "graph.json": candidate_graph_text,
+            "GRAPH_REPORT.md": report,
+            ".graph3d_analysis.json": analysis_text,
+        }
+        html_written = False
+        if not no_change:
+            with tempfile.TemporaryDirectory(prefix="graph3d-stage-") as stage:
+                try:
+                    html_target = Path(stage) / "graph.html"
+                    to_html(G, communities, str(html_target), community_labels=labels or None)
+                    products["graph.html"] = html_target.read_bytes()
+                    html_written = True
+                except ValueError as viz_err:
+                    print(f"[graph3d watch] Skipped graph.html: {viz_err}")
+        elif (out / "graph.html").is_file():
+            products["graph.html"] = (out / "graph.html").read_bytes()
         publish_bundle(
-            out,
-            {
-                "graph.json": candidate_graph_text,
-                "GRAPH_REPORT.md": report,
-                ".graph3d_analysis.json": analysis_text,
-            },
-            expected_files={
-                "graph.json": _file_sha256_or_none(existing_graph),
-                "GRAPH_REPORT.md": _file_sha256_or_none(report_path),
-                ".graph3d_analysis.json": _file_sha256_or_none(analysis_path),
-            },
+            out, products, expected_current_hash=baseline.current_hash,
+            expected_files=baseline.expected_files,
         )
         labels_file.write_text(labels_json, encoding="utf-8")
 
         try:
             from graph3d.detect import save_manifest
-            save_manifest(detected["files"], kind="ast")
+            save_manifest(detected["files"], manifest_path=str(out / "manifest.json"), kind="ast")
         except Exception:
             pass
-
-        # to_html raises ValueError for graphs > MAX_NODES_FOR_VIZ (5000).
-        # Wrap so core outputs (graph.json + GRAPH_REPORT.md) always land.
-        html_written = False
-        if not no_change:
-            try:
-                to_html(G, communities, str(out / "graph.html"), community_labels=labels or None)
-                html_written = True
-            except ValueError as viz_err:
-                print(f"[graph3d watch] Skipped graph.html: {viz_err}")
-                stale = out / "graph.html"
-                if stale.exists():
-                    stale.unlink()
 
         # Regenerate callflow HTML if the user previously generated one —
         # opt-in by existence so users who never ran callflow-html aren't affected.

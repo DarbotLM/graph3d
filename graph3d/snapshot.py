@@ -89,6 +89,26 @@ class PublishResult:
     stale_flat_files_removed: tuple[str, ...] = ()
 
 
+@dataclass(frozen=True)
+class PublicationBaseline:
+    current_hash: str
+    expected_files: "dict[str, str | None]"
+
+
+def capture_publication_baseline(
+    output_dir: "str | Path", filenames: tuple[str, ...]
+) -> PublicationBaseline:
+    """Capture before reading inputs; managed-file drift remains protected."""
+    root = Path(output_dir).resolve()
+    current = read_current_generation(root)
+    managed = set(current["files"]) if current else set()
+    expected = {
+        name: _file_sha256_or_none(root / _normalize_filename(name))
+        for name in filenames if name not in managed
+    }
+    return PublicationBaseline(current["bundle_hash"] if current else "", expected)
+
+
 def _sha256_bytes(data: bytes) -> str:
     return hashlib.sha256(data).hexdigest()
 
