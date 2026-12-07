@@ -59,18 +59,24 @@ print(summary["total_files"], summary["total_words"])
 ```python
 from pathlib import Path
 from graph3d.extract import collect_files, extract
+from graph3d.detect import detect
 from graph3d.build import build_from_json
 from graph3d.cluster import cluster
 from graph3d.analyze import god_nodes, surprising_connections
 from graph3d.report import generate
 
-files = collect_files(Path("graph3d"))
-extraction = extract(files)
+root = Path(".").resolve()
+detection = detect(root)
+files = collect_files(root / "graph3d", root=root)
+extraction = extract(files, cache_root=root)
 graph = build_from_json(extraction)
 communities = cluster(graph)
 gods = god_nodes(graph)
 surprises = surprising_connections(graph, communities)
-report = generate(graph, communities, {}, {}, gods, surprises, extraction)
+report = generate(
+    graph, communities, {}, {}, gods, surprises, detection,
+    {"input_tokens": 0, "output_tokens": 0}, root=str(root),
+)
 ```
 
 ### Validate extraction JSON
@@ -109,8 +115,38 @@ Use the Python CLI directly when Python is already the runtime boundary:
 ```bash
 uvx graph3d --help
 graph3d query "How does extraction flow into reporting?"
+graph3d query "How does extraction flow into reporting?" --depth 2 --format json
 graph3d update .
 ```
+
+The JSON format is a machine-readable response, not a request to parse the
+human-readable renderer. Invalid formats/depths fail explicitly. `update` performs
+local structural extraction and writes a new accepted snapshot; do not run it
+against an inventory or historical snapshot simply to refresh its presentation.
+
+## Snapshot publication
+
+`graph3d.snapshot.publish_bundle(output_dir, files, ...)` accepts a mapping of
+relative artifact filenames to UTF-8 strings or opaque bytes. It writes an
+immutable generation and atomically selects it through
+`.graph3d/current.json`. `read_current_generation()` returns the accepted
+generation identity; snapshot-aware readers must use that selection for
+cross-file consistency. Flat legacy mirrors are individually atomic, not a
+multi-file filesystem transaction.
+
+Pass `expected_current_hash` from the observed generation to reject a concurrent
+publisher. An empty string asserts that no generation exists; `None` disables
+that particular check. `expected_files` maps flat input names to observed SHA256
+hashes (`None` asserts absence) and is checked under the same writer lock.
+This protects against older producers that do not yet publish a generation.
+Previously managed files edited by a user are protected from replacement or
+removal unless the caller deliberately supplies the matching expected hash.
+Publication errors are not successful refreshes.
+
+The `threedkg_graph` domain adapter uses this mechanism without flattening opaque
+HP11D metadata or changing the original graph/archive inputs during a view refresh.
+Keep the compatible engine and adapter revisions paired until their release
+metadata identifies the same supported API.
 
 Use the npm launcher when the caller is Node-based or wants a one-shot `npx`
 workflow:
@@ -145,5 +181,7 @@ See `docs/specs/graph3d-platform-buildout.md` for the buildout spec.
 - Preserve the existing `graph3d` CLI command and Python imports.
 - Keep `graph3d` as the umbrella package for existing users.
 - Add new packages as narrower entry points rather than breaking current installs.
-- Version Python, npm, MCP, OpenAPI, and SDK contracts together.
+- Keep Python and npm package versions aligned. The artifact schema
+  `graph3d_schema.version` is `"1.0"`; SDK/CLI/MCP response `schema_version` is
+  `"1.0.0"`. These are separate existing contracts, not interchangeable values.
 - Treat graph JSON, extraction JSON, and MCP tool schemas as public contracts.

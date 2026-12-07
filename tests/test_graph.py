@@ -51,6 +51,18 @@ from graph3d.report import generate
 FIXTURES = Path(__file__).parent / "fixtures"
 
 
+def test_native_numeric_dependencies_support_the_active_python():
+    import numpy as np
+    from datasketch import MinHash
+    from scipy.linalg import norm
+
+    assert np.isfinite(np.finfo(np.longdouble).eps)
+    assert norm(np.array([3.0, 4.0])) == pytest.approx(5.0)
+    sketch = MinHash(num_perm=32)
+    sketch.update(b"graph3d-native-runtime")
+    assert sketch.jaccard(sketch) == pytest.approx(1.0)
+
+
 def _load_extraction() -> dict:
     return json.loads((FIXTURES / "extraction.json").read_text())
 

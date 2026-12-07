@@ -13,6 +13,7 @@ requires-python = ">=3.14"
 dependencies = [
     "networkx",
     "datasketch",
+    "numpy>=2.1,<3; python_version >= '3.13'",
     "rapidfuzz",
     "tree-sitter>=0.23.0",
     "tree-sitter-python",
