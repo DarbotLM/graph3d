@@ -1,0 +1,187 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "$id": "https://graph3d.dev/schemas/shape-som-v1.schema.json",
+  "title": "graph3d shape semantic object model",
+  "description": "shape-som/v1 document produced by graph3d.shape_som: polycube shape classes, bound objects, per-session shape path patterns, cross-session transitions, time-bucket occurrence, and Plinko outcome cups. Built from the bundled shape-library/v1 library.",
+  "type": "object",
+  "required": ["schema", "library", "timeline", "classes", "objects", "sessions", "patterns", "transitions", "occurrence", "outcomes"],
+  "additionalProperties": false,
+  "properties": {
+    "schema": { "const": "shape-som/v1" },
+    "library": { "const": "shape-library/v1" },
+    "timeline": {
+      "type": "object",
+      "required": ["start", "end", "buckets"],
+      "additionalProperties": false,
+      "properties": {
+        "start": { "type": ["number", "null"] },
+        "end": { "type": ["number", "null"] },
+        "buckets": { "type": "integer", "minimum": 1 }
+      }
+    },
+    "classes": {
+      "type": "array",
+      "items": {
+        "type": "object",
+        "required": ["shp", "id", "label", "color"],
+        "properties": {
+          "shp": { "$ref": "#/$defs/shapeId" },
+          "id": { "type": "string", "minLength": 1 },
+          "label": { "type": "string" },
+          "group": { "type": "string" },
+          "color": { "type": "string", "minLength": 1 },
+          "polycubes": { "type": "array", "items": { "type": "string" } }
+        }
+      }
+    },
+    "objects": {
+      "type": "array",
+      "items": {
+        "type": "object",
+        "required": ["oid", "shp", "frm", "cat", "node"],
+        "additionalProperties": false,
+        "properties": {
+          "oid": { "type": "string", "pattern": "^obj\\.[a-z0-9_.]+\\.[0-9]+$" },
+          "shp": { "$ref": "#/$defs/shapeId" },
+          "frm": { "type": "string", "pattern": "^frm\\.[A-Za-z0-9_.]+$" },
+          "cat": { "type": "string", "minLength": 1 },
+          "node": { "type": "string", "minLength": 1 }
+        }
+      }
+    },
+    "sessions": {
+      "type": "array",
+      "items": {
+        "type": "object",
+        "required": ["id", "label", "t", "bucket", "hub", "object", "path", "steps", "outcome"],
+        "properties": {
+          "id": { "type": "string", "minLength": 1 },
+          "label": { "type": "string" },
+          "start": { "type": ["string", "number"] },
+          "t": { "type": "number", "minimum": 0, "maximum": 1 },
+          "bucket": { "type": "integer", "minimum": 0 },
+          "hub": { "$ref": "#/$defs/shapeId" },
+          "object": { "type": ["string", "null"] },
+          "path": { "$ref": "#/$defs/patternId" },
+          "steps": {
+            "type": "array",
+            "minItems": 1,
+            "items": {
+              "type": "object",
+              "required": ["index", "shp"],
+              "properties": {
+                "index": { "type": "integer", "minimum": 0 },
+                "shp": { "$ref": "#/$defs/shapeId" }
+              }
+            }
+          },
+          "outcome": {
+            "type": "object",
+            "required": ["cup", "points", "plinko"],
+            "properties": {
+              "cup": { "enum": ["test", "reasoning", "unscored", "html", "github"] },
+              "points": { "type": "integer" },
+              "why": { "type": "array", "items": { "type": "string" } },
+              "plinko": {
+                "type": "object",
+                "required": ["bin", "lanes"],
+                "properties": {
+                  "bin": { "type": "integer", "minimum": 0 },
+                  "lanes": { "type": "array", "items": { "type": "integer", "minimum": 0 } }
+                }
+              }
+            }
+          }
+        }
+      }
+    },
+    "patterns": {
+      "type": "array",
+      "items": {
+        "type": "object",
+        "required": ["id", "signature", "steps", "length", "sessions", "count"],
+        "additionalProperties": false,
+        "properties": {
+          "id": { "$ref": "#/$defs/patternId" },
+          "signature": { "type": "string" },
+          "steps": { "type": "array", "minItems": 1, "items": { "$ref": "#/$defs/shapeId" } },
+          "length": { "type": "integer", "minimum": 1 },
+          "sessions": { "type": "array", "minItems": 1, "items": { "type": "string" } },
+          "count": { "type": "integer", "minimum": 1 }
+        }
+      }
+    },
+    "transitions": {
+      "type": "array",
+      "items": {
+        "type": "object",
+        "required": ["from", "to", "count"],
+        "additionalProperties": false,
+        "properties": {
+          "from": { "$ref": "#/$defs/shapeId" },
+          "to": { "$ref": "#/$defs/shapeId" },
+          "count": { "type": "integer", "minimum": 1 }
+        }
+      }
+    },
+    "occurrence": {
+      "type": "object",
+      "required": ["buckets", "rows", "cooccurrence"],
+      "properties": {
+        "buckets": { "type": "integer", "minimum": 1 },
+        "rows": {
+          "type": "array",
+          "items": {
+            "type": "object",
+            "required": ["shp", "counts", "total"],
+            "properties": {
+              "shp": { "$ref": "#/$defs/shapeId" },
+              "counts": { "type": "array", "items": { "type": "integer", "minimum": 0 } },
+              "total": { "type": "integer", "minimum": 0 },
+              "first": { "type": ["number", "null"] },
+              "last": { "type": ["number", "null"] }
+            }
+          }
+        },
+        "cooccurrence": {
+          "type": "array",
+          "items": {
+            "type": "object",
+            "required": ["a", "b", "count"],
+            "properties": {
+              "a": { "$ref": "#/$defs/shapeId" },
+              "b": { "$ref": "#/$defs/shapeId" },
+              "count": { "type": "integer", "minimum": 1 }
+            }
+          }
+        }
+      }
+    },
+    "outcomes": {
+      "type": "object",
+      "required": ["cups", "score", "scored", "total"],
+      "additionalProperties": false,
+      "properties": {
+        "cups": {
+          "type": "array",
+          "items": {
+            "type": "object",
+            "required": ["cup", "sessions", "points"],
+            "properties": {
+              "cup": { "type": "string" },
+              "sessions": { "type": "integer", "minimum": 0 },
+              "points": { "type": "integer" }
+            }
+          }
+        },
+        "score": { "type": "integer" },
+        "scored": { "type": "integer", "minimum": 0 },
+        "total": { "type": "integer", "minimum": 0 }
+      }
+    }
+  },
+  "$defs": {
+    "shapeId": { "type": "string", "pattern": "^shp\\.[a-z0-9_]+(\\.[a-z0-9_]+)*$" },
+    "patternId": { "type": "string", "pattern": "^spp\\.[0-9a-f]{8}$" }
+  }
+}

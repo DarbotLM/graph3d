@@ -1449,6 +1449,10 @@ def main() -> None:
         print("  install [--platform P]  copy skill to platform config dir (claude|windows|codex|opencode|aider|claw|droid|trae|trae-cn|gemini|cursor|antigravity|hermes|kiro|pi|devin)")
         print("  uninstall               remove graph3d from all detected platforms in one shot")
         print("    --purge                 also delete graph3d-out/ directory")
+        print("  shapes <sessions.json>  build a shape-som/v1 model (polycube shape path semantic object model)")
+        print("    --out FILE              write the model JSON (default: stdout)")
+        print("    --graph FILE            also write an extraction-shaped graph projection")
+        print("    --buckets N             session-time buckets (default 24)")
         print("  path \"A\" \"B\"            shortest path between two nodes in graph.json")
         print("    --graph <path>          path to graph.json (default graph3d-out/graph.json)")
         print("  explain \"X\"             plain-language explanation of a node and its neighbors")
@@ -1913,6 +1917,63 @@ def main() -> None:
         else:
             print("Usage: graph3d hook [install|uninstall|status]", file=sys.stderr)
             sys.exit(1)
+    elif cmd == "shapes":
+        from graph3d.shape_som import ShapeModel
+        args = sys.argv[2:]
+        src = None
+        out_path = None
+        graph_out = None
+        buckets = 24
+        i = 0
+        while i < len(args):
+            if args[i] in ("--out", "--graph", "--buckets") and i + 1 < len(args):
+                if args[i] == "--out":
+                    out_path = args[i + 1]
+                elif args[i] == "--graph":
+                    graph_out = args[i + 1]
+                else:
+                    try:
+                        buckets = int(args[i + 1])
+                    except ValueError:
+                        print("error: --buckets must be an integer", file=sys.stderr)
+                        sys.exit(1)
+                i += 2
+            elif not args[i].startswith("--") and src is None:
+                src = args[i]
+                i += 1
+            else:
+                print(f"error: unknown argument {args[i]!r}", file=sys.stderr)
+                sys.exit(1)
+        if src is None:
+            print("Usage: graph3d shapes <sessions.json> [--out FILE] [--graph FILE] [--buckets N]", file=sys.stderr)
+            sys.exit(1)
+        try:
+            sessions = json.loads(Path(src).read_text(encoding="utf-8"))
+        except (OSError, ValueError) as exc:
+            print(f"error: cannot read sessions from {src}: {exc}", file=sys.stderr)
+            sys.exit(1)
+        if isinstance(sessions, dict):
+            sessions = sessions.get("sessions", [])
+        if not isinstance(sessions, list):
+            print("error: sessions.json must be a list of sessions", file=sys.stderr)
+            sys.exit(1)
+        shape_model = ShapeModel()
+        model = shape_model.build_model(sessions, buckets=buckets)
+        report = shape_model.validate(model)
+        if not report["ok"]:
+            for err in report["errors"]:
+                print(f"error: {err}", file=sys.stderr)
+            sys.exit(1)
+        text = json.dumps(model, indent=2, ensure_ascii=False)
+        if out_path:
+            Path(out_path).write_text(text + "\n", encoding="utf-8")
+            print(f"shape model: {len(model['sessions'])} sessions, {len(model['patterns'])} patterns -> {out_path}")
+        else:
+            print(text)
+        if graph_out:
+            Path(graph_out).write_text(
+                json.dumps(shape_model.to_graph(model), indent=2, ensure_ascii=False) + "\n", encoding="utf-8")
+            print(f"graph projection -> {graph_out}", file=sys.stderr if not out_path else sys.stdout)
     elif cmd == "query":
         if len(sys.argv) < 3:
             print("Usage: graph3d query \"<question>\" [--dfs] [--context C] [--budget N] [--depth N] [--format text|json] [--graph path]", file=sys.stderr)

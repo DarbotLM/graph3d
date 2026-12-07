@@ -4,6 +4,7 @@ Full release notes with details on each version: [GitHub Releases](https://githu
 
 ## Unreleased
 
+- Feat(shapes): `graph3d.shape_som` ports the polycube shape semantic object model. A shared `shape-library/v1` (bundled at `graph3d/schemas/shape-library.v1.json`) drives deterministic classification of session text into shape classes, unique `shp.*`/`frm.*`/`obj.*`/`spp.*` ids, per-session shape path patterns, time-bucket occurrence, and Plinko outcome cups. Exposed as `ShapeModel`, `create_shape_model`, `build_shape_model`, the `graph3d shapes <sessions.json> [--out] [--graph] [--buckets]` command, the `schemas/shape-som-v1.schema.json` contract, and the `g3dkg:schema.ShapePathPattern` term. Output is JSON-equivalent to the 3DKG JavaScript engine for the same library and sessions.
 - Fix(mcp): Git metadata subprocesses use a disconnected stdin so an update cannot consume or wait on the MCP protocol stream. The real-stdio regression now performs an update and a subsequent prompt request.
 - Fix(snapshot): capture writer baselines before computation and stage cluster/extract outputs before publication. Update includes graph HTML in its cohort, rejects modified managed sidecars, restores missing derived analysis, and writes its manifest only under the selected workspace.
 - Fix(packaging): include the runtime terminology and graph-object-model schemas in the npm archive, matching the Python wheel instead of relying on assets present only in a checkout.

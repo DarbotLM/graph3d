@@ -19,6 +19,9 @@ def __getattr__(name):
         "to_svg": ("graph3d.export", "to_svg"),
         "to_canvas": ("graph3d.export", "to_canvas"),
         "to_wiki": ("graph3d.wiki", "to_wiki"),
+        "ShapeModel": ("graph3d.shape_som", "ShapeModel"),
+        "create_shape_model": ("graph3d.shape_som", "create_shape_model"),
+        "build_shape_model": ("graph3d.shape_som", "build_shape_model"),
     }
     if name in _map:
         import importlib

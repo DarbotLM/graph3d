@@ -213,6 +213,22 @@ TERMS: tuple[Term, ...] = (
         },
     ),
     Term(
+        "g3dkg:schema.ShapePathPattern",
+        "shape path pattern",
+        ("shape-path", "polycube-path", "shape-som", "shape-object-model"),
+        "The ordered polycube shape classes a session passes through, hashed to a stable spp.* id and scored into a Plinko outcome cup.",
+        {
+            "graph3d": "shape_som.py (shp.*/frm.*/obj.*/spp.* ids, shape-som/v1)",
+            "obsidian": "—",
+            "txt2kg": "—",
+            "graphrag": "community report (loosely)",
+            "neo4j": "path pattern (loosely)",
+            "rdf": "—",
+            "networkx": "—",
+            "karpathy_llmos": "—",
+        },
+    ),
+    Term(
         "g3dkg:core.Hyperedge",
         "hyperedge",
         ("group-relation", "n-ary-link", "hypergraph-edge"),
