@@ -699,6 +699,7 @@ def serve(graph_path: str = "graph3d-out/graph.json") -> None:
         from mcp.server.stdio import stdio_server
         from mcp import types
         from mcp.types import AnyUrl
+        from mcp.shared.exceptions import McpError
     except ImportError as e:
         raise ImportError('mcp not installed. Run: pip install "graph3d[mcp]"') from e
 
@@ -1260,6 +1261,168 @@ def serve(graph_path: str = "graph3d-out/graph.json") -> None:
             except Exception:
                 pass
         return {cid: f"Community {cid}" for cid in communities}
+
+    # --- Prompts: REQUIRED_PROMPTS catalog wired to real list_prompts/get_prompt
+    # protocol handlers. Previously the catalog was only ever read by
+    # graph://schema and the static contract-catalog unit test
+    # (test_platform_contracts.py); no runtime handler was registered for
+    # ListPromptsRequest/GetPromptRequest, so a real MCP client calling
+    # session.list_prompts() received McpError METHOD_NOT_FOUND from the SDK's
+    # own dispatcher (mcp.server.lowlevel.server.Server._handle_request's
+    # `else` branch - no handler in self.request_handlers for that request
+    # type). Each prompt body below is grounded in the live G/communities state
+    # via the same _tool_* helpers the tools above use (so _maybe_reload() keeps
+    # prompt content current too) rather than static boilerplate text.
+    def _prompt_architecture_review(arguments: dict) -> str:
+        focus = str(arguments.get("focus") or "").strip()
+        labels = _load_community_labels()
+        comm_lines = [
+            f"- {labels.get(cid, f'Community {cid}')} ({len(nodes)} nodes)"
+            for cid, nodes in sorted(communities.items(), key=lambda kv: -len(kv[1]))[:15]
+        ]
+        sections = [
+            "Review the architecture of this codebase using the grounded graph context "
+            "below. Identify major subsystems, their responsibilities, and how they "
+            "interact; flag any concentration of responsibility (god nodes) or weakly "
+            "connected areas as risks.",
+            "## Graph summary\n" + _tool_graph_stats({}),
+            "## Top communities\n" + ("\n".join(comm_lines) if comm_lines else "(no communities detected)"),
+            "## Most-connected nodes\n" + _tool_god_nodes({"top_n": 10}),
+        ]
+        if focus:
+            sections.append(f"## Focus: {focus}\n" + _tool_get_node({"label": focus}))
+        return "\n\n".join(sections)
+
+    def _prompt_implementation_map(arguments: dict) -> str:
+        concept = str(arguments.get("concept") or "").strip()
+        if not concept:
+            raise McpError(types.ErrorData(
+                code=types.INVALID_PARAMS,
+                message="implementation_map requires a non-empty 'concept' argument.",
+            ))
+        return "\n\n".join([
+            f"Map where the implementation concern '{concept}' lives using the graph "
+            "artifacts below. If no matching node was found, say so explicitly rather "
+            "than guessing a location.",
+            "## Node detail\n" + _tool_get_node({"label": concept}),
+            "## Direct neighbors\n" + _tool_get_neighbors({"label": concept}),
+        ])
+
+    def _prompt_risk_review(arguments: dict) -> str:
+        concept = str(arguments.get("concept") or "").strip()
+        if not concept:
+            raise McpError(types.ErrorData(
+                code=types.INVALID_PARAMS,
+                message="risk_review requires a non-empty 'concept' argument.",
+            ))
+        try:
+            depth = int(arguments.get("depth", 2))
+        except (TypeError, ValueError):
+            depth = 2
+        return "\n\n".join([
+            f"Assess the merge/change risk of modifying '{concept}' using the affected "
+            "graph neighborhood below. Call out blast radius, cross-community impact, "
+            "and anything that could not be resolved in the graph.",
+            "## Affected neighborhood\n" + _tool_graph3d_affected({"query": concept, "depth": depth}),
+        ])
+
+    def _prompt_test_plan_from_graph(arguments: dict) -> str:
+        concept = str(arguments.get("concept") or "").strip()
+        if not concept:
+            raise McpError(types.ErrorData(
+                code=types.INVALID_PARAMS,
+                message="test_plan_from_graph requires a non-empty 'concept' argument.",
+            ))
+        try:
+            depth = int(arguments.get("depth", 2))
+        except (TypeError, ValueError):
+            depth = 2
+        return "\n\n".join([
+            f"Generate a test plan for changes to '{concept}' covering the affected graph "
+            "regions below. Propose concrete test cases per affected node/relation; "
+            "explicitly note any region that could not be resolved in the graph rather "
+            "than inventing tests for it.",
+            "## Affected regions\n" + _tool_graph3d_affected({"query": concept, "depth": depth}),
+        ])
+
+    _prompt_builders = {
+        "architecture_review": _prompt_architecture_review,
+        "implementation_map": _prompt_implementation_map,
+        "risk_review": _prompt_risk_review,
+        "test_plan_from_graph": _prompt_test_plan_from_graph,
+    }
+    _prompt_arguments: dict[str, list] = {
+        "architecture_review": [
+            types.PromptArgument(
+                name="focus",
+                description="Optional node label/keyword to additionally zoom in on.",
+                required=False,
+            ),
+        ],
+        "implementation_map": [
+            types.PromptArgument(
+                name="concept",
+                description="Implementation concern to map (node label or keyword).",
+                required=True,
+            ),
+        ],
+        "risk_review": [
+            types.PromptArgument(
+                name="concept",
+                description="Changed concept/area to assess merge risk for.",
+                required=True,
+            ),
+            types.PromptArgument(
+                name="depth",
+                description="Neighborhood depth to consider (default 2).",
+                required=False,
+            ),
+        ],
+        "test_plan_from_graph": [
+            types.PromptArgument(
+                name="concept",
+                description="Changed/implemented area that needs test coverage.",
+                required=True,
+            ),
+            types.PromptArgument(
+                name="depth",
+                description="Neighborhood depth to consider (default 2).",
+                required=False,
+            ),
+        ],
+    }
+
+    @server.list_prompts()
+    async def list_prompts() -> list[types.Prompt]:
+        return [
+            types.Prompt(
+                name=prompt.name,
+                description=prompt.description,
+                arguments=_prompt_arguments.get(prompt.name, []),
+            )
+            for prompt in REQUIRED_PROMPTS
+        ]
+
+    @server.get_prompt()
+    async def get_prompt(name: str, arguments: dict[str, str] | None) -> types.GetPromptResult:
+        _maybe_reload()
+        builder = _prompt_builders.get(name)
+        if builder is None:
+            raise McpError(types.ErrorData(
+                code=types.INVALID_PARAMS,
+                message=f"Unknown prompt: {name!r}. Available prompts: {sorted(_prompt_builders)}",
+            ))
+        description = next(p.description for p in REQUIRED_PROMPTS if p.name == name)
+        text = builder(arguments or {})
+        return types.GetPromptResult(
+            description=description,
+            messages=[
+                types.PromptMessage(
+                    role="user",
+                    content=types.TextContent(type="text", text=text),
+                )
+            ],
+        )
 
     @server.list_resources()
     async def list_resources() -> list[types.Resource]:

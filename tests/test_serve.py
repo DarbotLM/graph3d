@@ -1,6 +1,7 @@
 """Consolidated table-driven tests for serve, MCP ingest, CLI, and schema paths."""
 from __future__ import annotations
 
+import asyncio
 import builtins
 import asyncio
 import json
@@ -18,7 +19,9 @@ import graph3d.__main__ as mainmod
 from graph3d import terminology
 from graph3d.build import build_from_json
 from graph3d.detect import FileType, classify_file, count_words
+from graph3d.export import to_json
 from graph3d.extract import _get_extractor, _make_id, extract, extract_json
+from graph3d.mcp_contracts import REQUIRED_PROMPTS
 from graph3d.mcp_ingest import MCP_CONFIG_FILENAMES, extract_mcp_config, is_mcp_config_path
 from graph3d.schema_paths import extract_json_schema_paths, extract_sqlite_schema
 from graph3d.serve import (
@@ -726,4 +729,122 @@ def test_schema_paths(tmp_path: Path) -> None:
     sqlite_terminals = {n["id"] for n in _schema_nodes(extract_sqlite_schema(session_db, include_content=False), "schema_terminal") if n["label"] == "session_id"}
     if not json_terminals or json_terminals != sqlite_terminals:
         failures.append(f"schema terminal mismatch: json={json_terminals} sqlite={sqlite_terminals}")
+    assert not failures, "\n".join(failures)
+
+
+def test_mcp_prompts_real_stdio_roundtrip(tmp_path: Path) -> None:
+    """Real MCP client against a real `graph3d.serve` subprocess (not mocked).
+
+    Reproduces the exact failure a real transport-acceptance check hit: a
+    client opens StdioServerParameters(command=<python>, args=["-B", "-m",
+    "graph3d.serve", graph.json], cwd=tmp), calls session.initialize(), then
+    session.list_prompts() - which previously raised McpError('Method not
+    found') because no ListPromptsRequest/GetPromptRequest handler was
+    registered at all (REQUIRED_PROMPTS was only ever read by graph://schema
+    and the static test_platform_contracts.py catalog check, never wired to a
+    runtime handler). This spawns the real subprocess and exercises the real
+    protocol round trip for all four catalog prompts plus explicit
+    unknown-name and missing-required-argument handling.
+    """
+    pytest.importorskip("mcp")
+    from mcp import ClientSession, StdioServerParameters
+    from mcp import types as mcp_types
+    from mcp.client.stdio import stdio_client
+    from mcp.shared.exceptions import McpError
+
+    graph = _graph()  # existing 5-node fixture: extract/cluster/build/report/isolated
+    communities = _communities_from_graph(graph)
+    out_dir = tmp_path / "graph3d-out"
+    out_dir.mkdir()
+    assert to_json(graph, communities, str(out_dir / "graph.json"), built_at_commit="test")
+
+    async def _run() -> dict:
+        params = StdioServerParameters(
+            command=sys.executable,
+            args=["-B", "-m", "graph3d.serve", str(out_dir / "graph.json")],
+            cwd=str(tmp_path),
+        )
+        async with stdio_client(params) as (read, write):
+            async with ClientSession(read, write) as session:
+                await session.initialize()
+                prompts_result = await session.list_prompts()
+
+                get_results = {
+                    "architecture_review": await session.get_prompt("architecture_review", {}),
+                    "implementation_map": await session.get_prompt("implementation_map", {"concept": "extract"}),
+                    "implementation_map_missing": await session.get_prompt(
+                        "implementation_map", {"concept": "no-such-concept-xyz"}
+                    ),
+                    "risk_review": await session.get_prompt("risk_review", {"concept": "extract", "depth": "2"}),
+                    "test_plan_from_graph": await session.get_prompt(
+                        "test_plan_from_graph", {"concept": "extract"}
+                    ),
+                }
+
+                try:
+                    await session.get_prompt("not_a_real_prompt", {})
+                    unknown_error = None
+                except McpError as exc:
+                    unknown_error = exc
+
+                try:
+                    await session.get_prompt("implementation_map", {})
+                    missing_arg_error = None
+                except McpError as exc:
+                    missing_arg_error = exc
+
+                return {
+                    "prompt_names": {p.name for p in prompts_result.prompts},
+                    "prompt_arg_counts": {p.name: len(p.arguments or []) for p in prompts_result.prompts},
+                    "results": get_results,
+                    "unknown_error": unknown_error,
+                    "missing_arg_error": missing_arg_error,
+                }
+
+    # Bounded cleanup: stdio_client's own context manager already closes the
+    # child's stdin and escalates SIGTERM/SIGKILL on exit; wait_for is a second,
+    # outer safety net so a hung handshake cannot stall the suite indefinitely.
+    result = asyncio.run(asyncio.wait_for(_run(), timeout=30))
+
+    failures = []
+    if not {p.name for p in REQUIRED_PROMPTS}.issubset(result["prompt_names"]):
+        failures.append(f"list_prompts missing catalog entries: {result['prompt_names']}")
+    if result["prompt_arg_counts"].get("implementation_map", 0) < 1:
+        failures.append("implementation_map should advertise a 'concept' argument")
+    if result["prompt_arg_counts"].get("risk_review", 0) < 1:
+        failures.append("risk_review should advertise a 'concept' argument")
+
+    arch_text = result["results"]["architecture_review"].messages[0].content.text
+    if "Graph summary" not in arch_text or "Nodes: 5" not in arch_text:
+        failures.append(f"architecture_review not grounded in real stats: {arch_text!r}")
+
+    impl_text = result["results"]["implementation_map"].messages[0].content.text
+    if "extract" not in impl_text.lower():
+        failures.append(f"implementation_map not grounded for known concept: {impl_text!r}")
+
+    impl_missing_text = result["results"]["implementation_map_missing"].messages[0].content.text
+    if "No node matching" not in impl_missing_text:
+        failures.append(f"implementation_map should explicitly report no match, got: {impl_missing_text!r}")
+
+    risk_text = result["results"]["risk_review"].messages[0].content.text
+    if "Affected neighborhood" not in risk_text:
+        failures.append(f"risk_review missing grounded affected-neighborhood section: {risk_text!r}")
+
+    plan_text = result["results"]["test_plan_from_graph"].messages[0].content.text
+    if "Affected regions" not in plan_text:
+        failures.append(f"test_plan_from_graph missing grounded affected-regions section: {plan_text!r}")
+
+    if result["unknown_error"] is None:
+        failures.append("get_prompt('not_a_real_prompt') should raise McpError, not succeed silently")
+    else:
+        if result["unknown_error"].error.code != mcp_types.INVALID_PARAMS:
+            failures.append(f"unknown prompt error code mismatch: {result['unknown_error'].error.code}")
+        if "not_a_real_prompt" not in result["unknown_error"].error.message:
+            failures.append(f"unknown prompt error message not explicit: {result['unknown_error'].error.message}")
+
+    if result["missing_arg_error"] is None:
+        failures.append("get_prompt('implementation_map', {}) should raise McpError for missing 'concept'")
+    elif "concept" not in result["missing_arg_error"].error.message:
+        failures.append(f"missing-argument error message not explicit: {result['missing_arg_error'].error.message}")
+
     assert not failures, "\n".join(failures)
