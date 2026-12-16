@@ -7,6 +7,7 @@ import re
 import sys
 import unicodedata
 from dataclasses import dataclass, field
+from html.parser import HTMLParser
 from pathlib import Path
 from typing import Callable, Any
 from .cache import load_cached, save_cached
@@ -102,6 +103,48 @@ _WORKSPACE_PACKAGE_CACHE: dict[str, dict[str, Path]] = {}
 _JS_CACHE_BYPASS_SUFFIXES = {".js", ".jsx", ".mjs", ".ts", ".tsx", ".vue", ".svelte"}
 _JS_RESOLVE_EXTS = (".ts", ".tsx", ".svelte", ".js", ".jsx", ".mjs")
 _JS_INDEX_FILES = ("index.ts", "index.tsx", "index.svelte", "index.js", "index.jsx", "index.mjs")
+
+class _ScriptBodyParser(HTMLParser):
+    """Collect complete script bodies using HTML parsing, not tag regexes."""
+
+    def __init__(self) -> None:
+        super().__init__(convert_charrefs=False)
+        self._depth = 0
+        self._current: list[str] = []
+        self.bodies: list[str] = []
+
+    def handle_starttag(self, tag: str, attrs: list[tuple[str, str | None]]) -> None:
+        if tag.lower() == "script":
+            self._depth += 1
+            if self._depth == 1:
+                self._current = []
+
+    def handle_endtag(self, tag: str) -> None:
+        if tag.lower() != "script" or self._depth == 0:
+            return
+        self._depth -= 1
+        if self._depth == 0:
+            self.bodies.append("".join(self._current))
+            self._current = []
+
+    def handle_data(self, data: str) -> None:
+        if self._depth:
+            self._current.append(data)
+
+    def handle_entityref(self, name: str) -> None:
+        if self._depth:
+            self._current.append(f"&{name};")
+
+    def handle_charref(self, name: str) -> None:
+        if self._depth:
+            self._current.append(f"&#{name};")
+
+
+def _script_bodies(source: str) -> list[str]:
+    parser = _ScriptBodyParser()
+    parser.feed(source)
+    parser.close()
+    return parser.bodies
 
 
 SEMANTIC_RELATIONS = frozenset({
@@ -3693,14 +3736,10 @@ def extract_svelte(path: Path) -> dict:
         # is not valid JS), so import_statement nodes are never reached and
         # static imports are silently dropped (#713). Regex over each script
         # body recovers them.
-        script_re = _re.compile(
-            r"<script\b[^>]*>([\s\S]*?)</script\s*>", _re.IGNORECASE
-        )
         static_import_re = _re.compile(
             r"""import\s+(?:[^'"`;]+?\s+from\s+)?['"]([^'"]+)['"]"""
         )
-        for script_match in script_re.finditer(src):
-            script_body = script_match.group(1)
+        for script_body in _script_bodies(src):
             for m in static_import_re.finditer(script_body):
                 raw = m.group(1)
                 if not raw:
@@ -3824,9 +3863,6 @@ def extract_astro(path: Path) -> dict:
         frontmatter_re = _re.compile(
             r"\A\s*---\s*\r?\n([\s\S]*?)\r?\n---\s*(?:\r?\n|\Z)"
         )
-        script_re = _re.compile(
-            r"<script\b[^>]*>([\s\S]*?)</script\s*>", _re.IGNORECASE
-        )
         static_import_re = _re.compile(
             r"""import\s+(?:[^'"`;]+?\s+from\s+)?['"]([^'"]+)['"]"""
         )
@@ -3834,8 +3870,7 @@ def extract_astro(path: Path) -> dict:
         fm = frontmatter_re.search(src)
         if fm:
             regions.append(fm.group(1))
-        for script_match in script_re.finditer(src):
-            regions.append(script_match.group(1))
+        regions.extend(_script_bodies(src))
         for region in regions:
             for m in static_import_re.finditer(region):
                 raw = m.group(1)

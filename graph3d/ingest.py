@@ -5,6 +5,7 @@ import re
 import urllib.error
 import urllib.parse
 from datetime import datetime, timezone
+from html.parser import HTMLParser
 from pathlib import Path
 
 from graph3d.security import safe_fetch, safe_fetch_text, validate_url
@@ -61,18 +62,79 @@ def _safe_filename(url: str, suffix: str) -> str:
     return name + suffix
 
 
+class _ActiveElementStripper(HTMLParser):
+    """Rebuild HTML while dropping script/style elements and all their contents."""
+
+    def __init__(self) -> None:
+        super().__init__(convert_charrefs=False)
+        self._hidden_depth = 0
+        self.parts: list[str] = []
+
+    def handle_starttag(self, tag: str, attrs: list[tuple[str, str | None]]) -> None:
+        if tag.lower() in {"script", "style"}:
+            self._hidden_depth += 1
+        elif self._hidden_depth == 0:
+            self.parts.append(self.get_starttag_text())
+
+    def handle_startendtag(
+        self,
+        tag: str,
+        attrs: list[tuple[str, str | None]],
+    ) -> None:
+        if tag.lower() in {"script", "style"}:
+            self._hidden_depth += 1
+        elif self._hidden_depth == 0:
+            self.parts.append(self.get_starttag_text())
+
+    def handle_endtag(self, tag: str) -> None:
+        if tag.lower() in {"script", "style"}:
+            self._hidden_depth = max(0, self._hidden_depth - 1)
+        elif self._hidden_depth == 0:
+            self.parts.append(f"</{tag}>")
+
+    def handle_data(self, data: str) -> None:
+        if self._hidden_depth == 0:
+            self.parts.append(data)
+
+    def handle_entityref(self, name: str) -> None:
+        if self._hidden_depth == 0:
+            self.parts.append(f"&{name};")
+
+    def handle_charref(self, name: str) -> None:
+        if self._hidden_depth == 0:
+            self.parts.append(f"&#{name};")
+
+    def handle_comment(self, data: str) -> None:
+        if self._hidden_depth == 0:
+            self.parts.append(f"<!--{data}-->")
+
+
+def _strip_active_html(html: str) -> str:
+    parser = _ActiveElementStripper()
+    parser.feed(html)
+    parser.close()
+    return "".join(parser.parts)
+
+
+def _is_host_or_subdomain(hostname: str, expected: str) -> bool:
+    return hostname == expected or hostname.endswith(f".{expected}")
+
+
 def _detect_url_type(url: str) -> str:
     """Classify the URL for targeted extraction."""
-    lower = url.lower()
-    if "twitter.com" in lower or "x.com" in lower:
-        return "tweet"
-    if "arxiv.org" in lower:
-        return "arxiv"
-    if "github.com" in lower:
-        return "github"
-    if "youtube.com" in lower or "youtu.be" in lower:
-        return "youtube"
     parsed = urllib.parse.urlparse(url)
+    hostname = (parsed.hostname or "").casefold().rstrip(".")
+    if _is_host_or_subdomain(hostname, "twitter.com") or _is_host_or_subdomain(hostname, "x.com"):
+        return "tweet"
+    if _is_host_or_subdomain(hostname, "arxiv.org"):
+        return "arxiv"
+    if _is_host_or_subdomain(hostname, "github.com"):
+        return "github"
+    if (
+        _is_host_or_subdomain(hostname, "youtube.com")
+        or _is_host_or_subdomain(hostname, "youtu.be")
+    ):
+        return "youtube"
     path = parsed.path.lower()
     if path.endswith(".pdf"):
         return "pdf"
@@ -88,8 +150,7 @@ def _fetch_html(url: str) -> str:
 def _html_to_markdown(html: str, url: str) -> str:
     """Convert HTML to clean markdown. Uses markdownify if available, else basic strip."""
     # Always pre-strip script/style so their text content never leaks into output
-    html = re.sub(r"<script[^>]*>.*?</script>", "", html, flags=re.DOTALL | re.IGNORECASE)
-    html = re.sub(r"<style[^>]*>.*?</style>", "", html, flags=re.DOTALL | re.IGNORECASE)
+    html = _strip_active_html(html)
     try:
         from markdownify import markdownify
         return markdownify(html, heading_style="ATX", bullets="-", strip=["img"])
@@ -103,7 +164,10 @@ def _html_to_markdown(html: str, url: str) -> str:
 def _fetch_tweet(url: str, author: str | None, contributor: str | None) -> tuple[str, str]:
     """Fetch a tweet URL. Returns (content, filename)."""
     # Normalize to twitter.com for oEmbed
-    oembed_url = url.replace("x.com", "twitter.com")
+    parsed = urllib.parse.urlparse(url)
+    if (parsed.hostname or "").casefold().rstrip(".") in {"x.com", "www.x.com"}:
+        parsed = parsed._replace(netloc="twitter.com")
+    oembed_url = parsed.geturl()
     oembed_api = f"https://publish.twitter.com/oembed?url={urllib.parse.quote(oembed_url)}&omit_script=true"
     try:
         data = json.loads(safe_fetch_text(oembed_api))
